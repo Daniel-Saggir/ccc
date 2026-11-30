@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""ccc-term: read and drive the terminal tabs of the CCC chat this runs in.
+  ccc-term list                                   the chat's terminal tabs (* = the one shown)
+  ccc-term read [--tab N] [--lines N]             a tab's text, last N lines (default 200)
+  ccc-term selection [--tab N]                    the text selected in a tab (default: any tab)
+  ccc-term run [--tab N | --new] [--wait S] CMD   type CMD + Enter in a tab; --wait S prints its output after S seconds
+"""
+import argparse
+import json
+import os
+import socket
+import sys
+import time
+
+SOCK = f"{os.environ.get('XDG_RUNTIME_DIR', '/tmp')}/{os.environ.get('CCC_PREFIX', 'ccc-app-')}control.sock"
+
+
+def ancestors():
+    """This process and its parents: CCC finds the chat by its Claude process among them."""
+    pids, pid = [], os.getpid()
+    while pid > 1:
+        pids.append(pid)
+        try:
+            with open(f'/proc/{pid}/stat') as f:
+                stat = f.read()
+        except OSError:
+            break
+        pid = int(stat[stat.rfind(')') + 2:].split()[1])
+    return pids
+
+
+def ask(**req):
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.connect(SOCK)
+            s.sendall((json.dumps({**req, 'pids': ancestors()}) + '\n').encode())
+            data = b''
+            while not data.endswith(b'\n'):
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+    except OSError:
+        sys.exit('ccc-term: CCC is not running (or is an older version without ccc-term support; reopen it)')
+    reply = json.loads(data or b'{}')
+    if 'error' in reply:
+        sys.exit('ccc-term: ' + reply['error'])
+    return reply
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest='cmd', required=True)
+    sub.add_parser('list')
+    r = sub.add_parser('read')
+    r.add_argument('--tab', type=int)
+    r.add_argument('--lines', type=int, default=200)
+    sel = sub.add_parser('selection')
+    sel.add_argument('--tab', type=int)
+    run = sub.add_parser('run')
+    where = run.add_mutually_exclusive_group()
+    where.add_argument('--tab', type=int)
+    where.add_argument('--new', action='store_true', help='in a new tab')
+    run.add_argument('--cwd', help='folder for a new tab')
+    run.add_argument('--wait', type=float, help='seconds to wait, then print the tab\'s last lines')
+    run.add_argument('command', nargs=argparse.REMAINDER)
+    a = p.parse_args()
+
+    if a.cmd == 'list':
+        reply = ask(cmd='list')
+        if not reply['tabs']:
+            print('no terminal tabs open (ccc-term run opens one)')
+        for t in reply['tabs']:
+            print(f"{t['tab']}{'*' if t['active'] else ' '} {t['title']}  {t['cwd']}{'  [has selection]' if t['selection'] else ''}")
+        if reply['tabs'] and not reply['shown']:
+            print('(the terminal pane is hidden)')
+    elif a.cmd == 'read':
+        print(ask(cmd='read', tab=a.tab, lines=a.lines)['text'])
+    elif a.cmd == 'selection':
+        print(ask(cmd='selection', tab=a.tab)['text'])
+    else:
+        command = ' '.join(a.command[1:] if a.command[:1] == ['--'] else a.command)
+        if not command:
+            sys.exit('ccc-term: no command given')
+        reply = ask(cmd='run', tab=a.tab, new=a.new, cwd=a.cwd, command=command)
+        print(f"ran in tab {reply['tab']} ({reply['title']})")
+        if a.wait:
+            time.sleep(a.wait)
+            print(ask(cmd='read', tab=reply['tab'], lines=60)['text'])
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,1671 @@
+#!/usr/bin/env python3
+"""ccc-app: desktop window for Claude Code: projects | chat (+ terminal) | changes + teammates.
+Every chat runs in its own tmux session (ccc-app-*), so closing the window leaves the chats running
+and the next launch shows them again."""
+import glob
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import threading
+import time
+import uuid
+
+import gi
+
+gi.require_version('Gtk', '4.0')
+gi.require_version('Adw', '1')
+gi.require_version('Vte', '3.91')
+from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango, Vte  # noqa: E402
+
+HOME = os.path.expanduser('~')
+os.environ['PATH'] = f'{HOME}/.local/bin:' + os.environ.get('PATH', '')
+for var in ('TMUX', 'TMUX_PANE'):
+    os.environ.pop(var, None)  # our tmux calls and the chats' tmux clients use the default server
+CLAUDE = os.environ.get('CCC_CLAUDE', 'claude --dangerously-skip-permissions')
+PREFIX = os.environ.get('CCC_PREFIX', 'ccc-app-')
+STATE = f'{HOME}/.config/{PREFIX}state.json'
+CONTROL = f"{os.environ.get('XDG_RUNTIME_DIR', '/tmp')}/{PREFIX}control.sock"  # for ccc-term
+VIEW = 'ccc-view-'  # grouped tmux sessions the Teammates pane looks through
+SHELL = os.environ.get('SHELL', '/bin/bash')
+HELP = '''Alt+↑ / Alt+↓   previous / next chat
+Alt+N   new chat (same folder)
+Alt+O   resume a past chat
+Alt+X   close the chat
+Alt+R   rename the chat
+Alt+J   terminal under the chat (again: hide)
+Ctrl+Shift+T / W   new / close terminal tab
+Ctrl+PgUp / PgDn   previous / next tab
+Ctrl+Shift+F   find in the terminal
+Ctrl+= / − / 0   bigger / smaller / normal text
+Right-click   copy, paste, open link, tabs
+Alt+←   show / hide the left pane (Projects)
+Alt+→   show / hide the right pane (Changes, Teammates, or their counts)
+Alt+D   show / hide Changes
+Alt+T   show / hide Teammates
+Alt+P   the chat's plan (Ctrl+Shift+V: preview / code)
+Ctrl+Shift+C / V   copy / paste
+Shift+drag   select text in a terminal
+
+Closing the window keeps every chat running.'''
+
+
+def tmux(*args):
+    return subprocess.run(['tmux', *args], capture_output=True, text=True).stdout.strip()
+
+
+def read_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+_roots = {}
+
+
+def repo_root(cwd):
+    if cwd not in _roots:
+        r = subprocess.run(['git', '-C', cwd, 'rev-parse', '--show-toplevel'], capture_output=True, text=True)
+        _roots[cwd] = r.stdout.strip() if r.returncode == 0 else cwd
+    return _roots[cwd]
+
+
+def stat(pid):
+    try:
+        with open(f'/proc/{pid}/stat') as f:
+            s = f.read()
+    except OSError:
+        return None
+    return s[s.rfind(')') + 2:].split()
+
+
+def is_live(s):
+    """The record's process is running and is the same process (start time matches), not a reused pid."""
+    st = stat(s['pid'])
+    return bool(st) and str(s.get('procStart')) == st[19]
+
+
+def ancestors(pid):
+    up = set()
+    while pid > 1 and pid not in up:
+        up.add(pid)
+        st = stat(pid)
+        pid = int(st[1]) if st else 0
+    return up
+
+
+def load():
+    """Live Claude sessions grouped by repo: [(root, [session])]. Each knows where it can be shown:
+    slot = our tmux session showing it, pane = a tmux pane elsewhere that can be moved in."""
+    panes = [line.split('\t') for line in
+             tmux('list-panes', '-a', '-F', '#{session_name}\t#{pane_id}\t#{pane_pid}').splitlines()
+             if not line.startswith(VIEW)]
+    att = {}
+    for line in tmux('list-sessions', '-F', '#{session_name}\t#{@ccc_att}').splitlines():
+        parts = line.split('\t')
+        if len(parts) == 2 and parts[1]:
+            att[parts[1]] = parts[0]
+    viewers = set(att.values())
+    d = f'{HOME}/.claude/sessions'
+    sessions = []
+    for name in os.listdir(d) if os.path.isdir(d) else []:
+        s = read_json(os.path.join(d, name)) if name.endswith('.json') else None
+        if not isinstance(s, dict) or not isinstance(s.get('pid'), int) or not s.get('sessionId') or not s.get('cwd'):
+            continue
+        if not is_live(s):
+            continue
+        up = ancestors(s['pid'])
+        hit = next(((sn, p) for sn, p, pid in panes if int(pid) in up), None)
+        if hit and hit[0] in viewers:
+            continue  # the `claude attach` viewer of a background chat
+        if s.get('tmux') and not hit:
+            continue  # a teammate on its team's own tmux server
+        s['pane'] = hit[1] if hit else None
+        s['slot'] = hit[0] if hit and hit[0].startswith(PREFIX) else att.get(s['sessionId'])
+        team = next(filter(None, (read_json(f"{HOME}/.claude/teams/session-{key[:8]}/config.json")
+                                  for key in (s['sessionId'], s.get('jobId') or ''))), {})
+        s['team'] = [m for m in team.get('members', []) if m.get('agentType') != 'team-lead']
+        sessions.append(s)
+    mates = {str(m.get('tmuxPaneId')) for s in sessions for m in s['team']}
+    repos = {}
+    for s in sessions:
+        if s['pane'] not in mates:
+            repos.setdefault(repo_root(s['cwd']), []).append(s)
+    return sorted((root, sorted(ss, key=lambda s: s.get('name') or '')) for root, ss in repos.items())
+
+
+def git_diff(cwd):
+    diff = subprocess.run(['git', '-C', cwd, 'diff', 'HEAD'], capture_output=True, text=True).stdout
+    status = subprocess.run(['git', '-C', cwd, 'status', '--porcelain', '-uall'], capture_output=True, text=True).stdout
+    files = []
+    for chunk in diff.split('\ndiff --git '):
+        chunk = chunk.removeprefix('diff --git ')
+        if not chunk.strip():
+            continue
+        head = chunk.split('\n', 1)[0]
+        at = chunk.find('\n@@')
+        hunks = chunk[at + 1:].splitlines() if at >= 0 else []
+        files.append({'path': head[head.rfind(' b/') + 3:], 'status': 'M', 'lines': hunks,
+                      'adds': sum(1 for x in hunks if x.startswith('+')),
+                      'dels': sum(1 for x in hunks if x.startswith('-'))})
+    for line in status.splitlines():
+        path = line[3:]
+        known = next((f for f in files if path.endswith(f['path'])), None)
+        if known:
+            known['status'] = line[:2].strip()
+        elif line.startswith('??'):
+            files.append(new_file(repo_root(cwd), path))
+        else:
+            files.append({'path': path, 'status': line[:2].strip(), 'lines': [], 'adds': 0, 'dels': 0})
+    return files
+
+
+def new_file(root, path):
+    """An untracked file, shown as all added lines (binary or unreadable: no lines)."""
+    try:
+        with open(os.path.join(root, path), 'rb') as f:
+            data = f.read(1_000_000)
+    except OSError:
+        data = b'\0'
+    lines = [] if b'\0' in data else ['+' + x for x in data.decode('utf-8', 'replace').splitlines()]
+    return {'path': path, 'status': 'U', 'lines': lines, 'adds': len(lines), 'dels': 0}
+
+
+def name_of(s):
+    return s.get('name') or s['sessionId'][:8]
+
+
+def where(s):
+    if s.get('status') == 'waiting':
+        return 'waiting for you' + (f" · {s['waitingFor']}" if s.get('waitingFor') else '')
+    if s['slot']:
+        return s.get('status') or 'open'
+    if s.get('kind') == 'bg':
+        return 'background · ' + (s.get('status') or 'idle')
+    if s['pane']:
+        return 'in tmux · click to move here'
+    return 'in a terminal'
+
+
+_merged = {}
+
+
+def finished_worktree(root):
+    """A git worktree (its .git is a file) whose branch has a merged PR. Asks gh at most every 5 minutes."""
+    at, done = _merged.get(root, (0, False))
+    if time.time() - at < 300:
+        return done
+    done = False
+    if os.path.isfile(os.path.join(root, '.git')):
+        branch = subprocess.run(['git', '-C', root, 'branch', '--show-current'], capture_output=True, text=True).stdout.strip()
+        if branch:
+            try:
+                r = subprocess.run(['gh', 'pr', 'view', branch, '--json', 'state', '-q', '.state'], cwd=root,
+                                   capture_output=True, text=True, timeout=20)
+                done = r.stdout.strip() == 'MERGED'
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+    _merged[root] = (time.time(), done)
+    return done
+
+
+def plan_of(s):
+    """The chat's plan: its plan-mode file (named after the session slug its transcript records),
+    else the last Markdown file with "plan" in its name that the chat wrote (like a team lead's PLAN.md)."""
+    for path in glob.glob(f"{HOME}/.claude/projects/*/{s['sessionId']}.jsonl"):
+        with open(path, 'rb') as f:
+            data = f.read()
+        slugs = re.findall(rb'"slug":"([^"]+)"', data)
+        if slugs and os.path.isfile(plan := f"{HOME}/.claude/plans/{slugs[-1].decode()}.md"):
+            return plan
+        written = re.findall(rb'"file_path":"([^"]*plan[^"/]*\.md)"', data, re.IGNORECASE)
+        for plan in reversed(written):
+            if os.path.isfile(plan.decode()):
+                return plan.decode()
+    return None
+
+
+SORTS = (('waiting', 'Waiting for me first'), ('name', 'Name'), ('recent', 'Recent activity'), ('newest', 'Newest first'))
+SHOWS = (('all', 'All chats'), ('waiting', 'Waiting for me'), ('busy', 'Working'), ('idle', 'Idle'))
+RANK = {'waiting': 0, 'busy': 1, 'idle': 2}
+
+
+def arrange(repos, finished, sort, show, finished_last, text):
+    """Filter and order the Projects list: [(root, [session])], groups ordered by their first chat."""
+    text = text.lower()
+
+    def keep(root, s):
+        return ((show == 'all' or (s.get('status') or 'idle') == show) and
+                (not text or text in f"{name_of(s)} {os.path.basename(root)} {s['cwd']}".lower()))
+
+    def key(s):
+        return {'waiting': (RANK.get(s.get('status'), 3), name_of(s).lower()), 'name': name_of(s).lower(),
+                'recent': -(s.get('statusUpdatedAt') or 0), 'newest': -(s.get('startedAt') or 0)}[sort]
+    groups = [(root, sorted((s for s in ss if keep(root, s)), key=key)) for root, ss in repos]
+    groups = [(root, ss) for root, ss in groups if ss]
+    return sorted(groups, key=lambda g: (finished_last and g[0] in finished,
+                                         os.path.basename(g[0]).lower() if sort == 'name' else key(g[1][0])))
+
+
+# ---------- tmux sessions that hold the chats ----------
+
+def slot_options(name, att=None):
+    opts = [('status', 'off'), ('prefix', 'None'), ('prefix2', 'None'), ('mouse', 'on')] + ([('@ccc_att', att)] if att else [])
+    args = []
+    for k, v in opts:
+        args += [';', 'set-option', '-t', name, k, v]
+    return args
+
+
+def new_slot(cwd, cmd, att=None):
+    """A tmux session running cmd. TMUX is unset inside, so Claude puts teammates on its own swarm server."""
+    name = PREFIX + uuid.uuid4().hex[:6]
+    tmux('new-session', '-d', '-s', name, '-c', cwd, '-x', '200', '-y', '50', '-e', 'PATH=' + os.environ['PATH'],
+         f'unset TMUX TMUX_PANE; exec {cmd}', *slot_options(name, att))
+    return name
+
+
+def adopt(pane, cwd):
+    """Move a chat's pane from another tmux session (like the old ccc workspace) into a session of our own."""
+    if tmux('show-options', '-qv', '-t', 'ccc', '@ccc_center') == pane:
+        tmux('set-option', '-q', '-t', 'ccc', '@ccc_center', '')  # so the old ccc layout keeper lets it go
+    name = PREFIX + uuid.uuid4().hex[:6]
+    first = tmux('new-session', '-d', '-s', name, '-c', cwd, '-P', '-F', '#{window_id}')
+    tmux('break-pane', '-d', '-s', pane, '-t', f'={name}:')
+    tmux('kill-window', '-t', first)
+    tmux(*slot_options(name)[1:])
+    return name
+
+
+def gather_mates(s):
+    """A lead running inside tmux splits its teammates into tmux panes, wherever its window was.
+    Move them into a 'team' window of the lead's own session, where the Teammates pane shows them."""
+    slot = s['slot']
+    shells = ('', 'zsh', 'bash', 'sh', 'fish')
+    live = dict(line.split('\t') for line in tmux('list-panes', '-a', '-F', '#{pane_id}\t#{pane_current_command}').splitlines())
+    mates = [p for p in (str(m.get('tmuxPaneId')) for m in s['team']) if live.get(p, '') not in shells]
+    if not mates:
+        return False
+    here = set(tmux('list-panes', '-t', f'={slot}:team', '-F', '#{pane_id}').split())
+    moved = False
+    for p in mates:
+        if p in here:
+            continue
+        if here:
+            tmux('join-pane', '-d', '-s', p, '-t', f'={slot}:team')
+        else:
+            tmux('break-pane', '-d', '-s', p, '-n', 'team', '-t', f'={slot}:')
+        here.add(p)
+        moved = True
+    if moved:
+        tmux('select-layout', '-t', f'={slot}:team', 'even-vertical')
+    return True
+
+
+# ---------- widgets ----------
+
+def rgba(spec):
+    c = Gdk.RGBA()
+    c.parse(spec)
+    return c
+
+
+FG, BG = rgba('#f6f5f4'), rgba('#1d1d20')
+PALETTE = [rgba(c) for c in ('#241f31', '#c01c28', '#2ec27e', '#f5c211', '#1e78e4', '#9841bb', '#0ab9dc', '#c0bfbc',
+                             '#5e5c64', '#ed333b', '#57e389', '#f8e45c', '#51a1ff', '#c061cb', '#4fd2fd', '#f6f5f4')]
+
+
+URL = Vte.Regex.new_for_match(r'https?://[^\s<>"\'()]+', -1, 0x00000400)  # 0x400: PCRE2_MULTILINE
+
+
+def shortcut(accel, fn):
+    return Gtk.Shortcut(trigger=Gtk.ShortcutTrigger.parse_string(accel),
+                        action=Gtk.CallbackAction.new(lambda *_: fn() or True))
+
+
+def zoom(t, factor):
+    t.set_font_scale(1 if factor is None else min(3.0, max(0.5, t.get_font_scale() * factor)))
+
+
+def terminal(argv, cwd, on_exit, font='Monospace 11', menu_items=()):
+    """menu_items: extra (label, callback) entries for the right-click menu."""
+    t = Vte.Terminal(hexpand=True, vexpand=True, scrollback_lines=10000)
+    t.set_mouse_autohide(True)
+    t.set_font(Pango.FontDescription.from_string(font))
+    t.set_colors(FG, BG, PALETTE)
+    t.set_cursor_blink_mode(Vte.CursorBlinkMode.OFF)
+    keys = Gtk.ShortcutController(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+    for accel, fn in (('<Control><Shift>c', lambda: t.copy_clipboard_format(Vte.Format.TEXT)),
+                      ('<Control><Shift>v', t.paste_clipboard),
+                      ('<Control>equal', lambda: zoom(t, 1.1)), ('<Control>plus', lambda: zoom(t, 1.1)),
+                      ('<Control>KP_Add', lambda: zoom(t, 1.1)), ('<Control>minus', lambda: zoom(t, 1 / 1.1)),
+                      ('<Control>KP_Subtract', lambda: zoom(t, 1 / 1.1)), ('<Control>0', lambda: zoom(t, None))):
+        keys.add_shortcut(shortcut(accel, fn))
+    t.add_controller(keys)
+
+    group = Gio.SimpleActionGroup()
+    actions = {}
+    menu, edit, more = Gio.Menu(), Gio.Menu(), Gio.Menu()
+    for i, (text, fn) in enumerate([('Copy', lambda: t.copy_clipboard_format(Vte.Format.TEXT)), ('Paste', t.paste_clipboard),
+                                    ('Select all', t.select_all), ('Open link', lambda: open_uri(t.menu_link)),
+                                    *menu_items]):
+        a = Gio.SimpleAction.new(f'a{i}', None)
+        a.connect('activate', lambda *_, fn=fn: fn())
+        group.add_action(a)
+        actions[text] = a
+        (edit if i < 3 else more).append(text, f'term.a{i}')
+    menu.append_section(None, edit)
+    menu.append_section(None, more)
+    t.insert_action_group('term', group)
+    popover = Gtk.PopoverMenu.new_from_model(menu)
+    popover.set_parent(t)
+    popover.set_has_arrow(False)
+    popover.set_halign(Gtk.Align.START)
+    t.connect('destroy', lambda *_: popover.unparent())
+    right = Gtk.GestureClick(button=3, propagation_phase=Gtk.PropagationPhase.CAPTURE)
+
+    def right_click(gesture, n, x, y):
+        gesture.set_state(Gtk.EventSequenceState.CLAIMED)  # ours, not tmux's own right-click menu
+        t.menu_link = t.check_hyperlink_at(x, y) or t.check_match_at(x, y)[0]
+        actions['Open link'].set_enabled(bool(t.menu_link))
+        actions['Copy'].set_enabled(t.get_has_selection())
+        spot = Gdk.Rectangle()
+        spot.x, spot.y, spot.width, spot.height = int(x), int(y), 1, 1
+        popover.set_pointing_to(spot)
+        popover.popup()
+    right.connect('pressed', right_click)
+    t.add_controller(right)
+    t.set_allow_hyperlink(True)
+    t.match_set_cursor_name(t.match_add_regex(URL, 0), 'pointer')
+    click = Gtk.GestureClick(button=1, propagation_phase=Gtk.PropagationPhase.CAPTURE)
+
+    def pressed(gesture, n, x, y):
+        t.link = t.check_hyperlink_at(x, y) or t.check_match_at(x, y)[0]
+        if t.link:
+            gesture.set_state(Gtk.EventSequenceState.CLAIMED)  # or the terminal takes the click for a selection
+
+    def released(_, n, x, y):
+        if t.link:
+            open_uri(t.link)
+            t.link = None
+    click.connect('pressed', pressed)
+    click.connect('released', released)
+    t.add_controller(click)
+    drop = Gtk.DropTarget.new(GObject.TYPE_NONE, Gdk.DragAction.COPY)
+    drop.set_gtypes([Gdk.FileList.__gtype__, GObject.TYPE_STRING])
+
+    def dropped(_, value, x, y):
+        if isinstance(value, Gdk.FileList):
+            value = ' '.join(shlex.quote(f.get_path() or f.get_uri()) for f in value.get_files()) + ' '
+        t.paste_text(value)  # typed in like a paste, the way other terminals take a drop
+        t.grab_focus()
+        return True
+    drop.connect('drop', dropped)
+    t.add_controller(drop)
+    t.connect('child-exited', on_exit)
+    t.pid = 0
+    t.spawn_async(Vte.PtyFlags.DEFAULT, cwd if os.path.isdir(cwd) else HOME, argv, None,
+                  GLib.SpawnFlags.SEARCH_PATH, None, None, -1, None, lambda term, pid, *_: setattr(term, 'pid', pid), None)
+    return t
+
+
+def type_in(t, text, fresh):
+    """Type text into a terminal. A shell just started drops what is typed before its prompt, so for a fresh one
+    wait until its output has been still for half a second (at most 8 seconds)."""
+    if not fresh:
+        t.feed_child(text.encode())
+        return
+    state = {'timer': 0, 'done': False}
+
+    def go():
+        if not state['done']:
+            state['done'] = True
+            t.disconnect(handler)
+            t.feed_child(text.encode())
+        return False
+
+    def changed(*_):
+        if state['timer']:
+            GLib.source_remove(state['timer'])
+        state['timer'] = GLib.timeout_add(500, go)
+    handler = t.connect('contents-changed', changed)
+    GLib.timeout_add(8000, go)
+
+
+def open_uri(uri):
+    if uri:
+        Gio.AppInfo.launch_default_for_uri(uri, None)
+
+
+def hang_up(t):
+    """End a terminal's program now; a removed widget only lets it go when Python frees it."""
+    if t.pid > 0:
+        try:
+            os.kill(t.pid, signal.SIGHUP)
+        except OSError:
+            pass
+
+
+def flat_button(icon, tip, fn, toggle=False):
+    b = icon_button(icon, tip, fn, toggle)
+    b.add_css_class('flat')
+    return b
+
+
+def icon_button(icon, tip, fn, toggle=False):
+    b = (Gtk.ToggleButton if toggle else Gtk.Button)(icon_name=icon, tooltip_text=tip)
+    b.connect('toggled' if toggle else 'clicked', lambda *_: fn())
+    return b
+
+
+def label(text, *classes, **kw):
+    return Gtk.Label(label=text, xalign=0, css_classes=list(classes), **kw)
+
+
+def panel(title, content, on_hide):
+    """A column with a title row and a hide button."""
+    head = Gtk.Box(spacing=6, margin_start=12, margin_end=6, margin_top=6, margin_bottom=6)
+    head.append(title)
+    title.set_hexpand(True)
+    hide = Gtk.Button(icon_name='window-close-symbolic', tooltip_text='Hide', css_classes=['flat', 'circular'])
+    hide.connect('clicked', lambda *_: on_hide())
+    head.append(hide)
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+    box.append(head)
+    box.append(Gtk.Separator())
+    box.append(content)
+    return box
+
+
+def scrolled(child):
+    return Gtk.ScrolledWindow(child=child, vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
+
+
+def diff_view(lines):
+    buf = Gtk.TextBuffer()
+    for tag, color in (('add', '#57e389'), ('del', '#f66151'), ('hunk', '#62a0ea')):
+        buf.create_tag(tag, foreground=color)
+    if not lines:
+        buf.set_text('(untracked or binary)')
+    for line in lines[:3000]:
+        tag = 'add' if line.startswith('+') else 'del' if line.startswith('-') else 'hunk' if line.startswith('@@') else None
+        if tag:
+            buf.insert_with_tags_by_name(buf.get_end_iter(), line + '\n', tag)
+        else:
+            buf.insert(buf.get_end_iter(), line + '\n')
+    view = Gtk.TextView(buffer=buf, editable=False, monospace=True, cursor_visible=False,
+                        left_margin=8, right_margin=8, top_margin=4, bottom_margin=4)
+    return Gtk.ScrolledWindow(child=view, vscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True)
+
+
+INLINE = re.compile(r'(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\([^)\s]+\)|https?://[^\s<>()|]*[^\s<>()|.,;:!?]'
+                    r'|(?<!\w)\*[^*\s][^*]*\*(?!\w)|(?<!\w)_[^_\s][^_]*_(?!\w))')
+ITEM = re.compile(r'(\s*)([-*+]|\d+[.)])\s+(.*)')
+
+
+def md_inline(text):
+    """Markdown inline styles as Pango markup: bold, italic, code, links and bare URLs."""
+    out = []
+    for part in INLINE.split(text):
+        if not part:
+            continue
+        esc = GLib.markup_escape_text(part)
+        if part.startswith('**') and len(part) > 4:
+            out.append(f'<b>{md_inline(part[2:-2])}</b>')
+        elif part.startswith('`') and len(part) > 2:
+            out.append(f'<span font_family="monospace" background="#3a3a40" foreground="#ffbe6f">'
+                       f'{GLib.markup_escape_text(part[1:-1])}</span>')
+        elif m := re.fullmatch(r'\[([^\]]+)\]\(([^)\s]+)\)', part):
+            out.append(f'<a href="{GLib.markup_escape_text(m.group(2))}">{md_inline(m.group(1))}</a>')
+        elif part.startswith('http'):
+            out.append(f'<a href="{esc}">{esc}</a>')
+        elif part[0] in '*_' and len(part) > 2 and part[-1] == part[0]:
+            out.append(f'<i>{md_inline(part[1:-1])}</i>')
+        else:
+            out.append(esc)
+    return ''.join(out)
+
+
+def md_blocks(text):
+    """Split Markdown into blocks: ('h', level, text) ('p', text) ('list', [(depth, marker, text)])
+    ('code', text) ('table', rows) ('quote', text) ('hr',). Lines of one paragraph or list item are joined."""
+    lines, i, blocks = text.splitlines(), 0, []
+
+    def starts_block(line):
+        return (not line.strip() or line.lstrip().startswith(('```', '#', '>', '|')) or ITEM.match(line)
+                or re.match(r'\s*(-{3,}|\*{3,}|_{3,})\s*$', line))
+    while i < len(lines):
+        line = lines[i]
+        if not line.strip():
+            i += 1
+        elif line.lstrip().startswith('```'):
+            j = i + 1
+            while j < len(lines) and not lines[j].lstrip().startswith('```'):
+                j += 1
+            blocks.append(('code', '\n'.join(lines[i + 1:j])))
+            i = j + 1
+        elif m := re.match(r'(#{1,6})\s+(.*)', line):
+            blocks.append(('h', len(m.group(1)), m.group(2)))
+            i += 1
+        elif line.lstrip().startswith('|'):
+            rows = []
+            while i < len(lines) and lines[i].lstrip().startswith('|'):
+                cells = [c.strip() for c in lines[i].strip().strip('|').split('|')]
+                if not all(re.fullmatch(r':?-+:?', c) for c in cells if c):
+                    rows.append(cells)
+                i += 1
+            blocks.append(('table', rows))
+        elif re.match(r'\s*(-{3,}|\*{3,}|_{3,})\s*$', line):
+            blocks.append(('hr',))
+            i += 1
+        elif line.startswith('>'):
+            quote = []
+            while i < len(lines) and lines[i].startswith('>'):
+                quote.append(lines[i].lstrip('> '))
+                i += 1
+            blocks.append(('quote', ' '.join(quote)))
+        elif ITEM.match(line):
+            items = []
+            while i < len(lines):
+                if m := ITEM.match(lines[i]):
+                    items.append([len(m.group(1).expandtabs(4)) // 2, m.group(2), m.group(3)])
+                elif lines[i].strip() and not starts_block(lines[i]):
+                    items[-1][2] += ' ' + lines[i].strip()
+                elif not lines[i].strip() and i + 1 < len(lines) and ITEM.match(lines[i + 1]):
+                    pass
+                else:
+                    break
+                i += 1
+            blocks.append(('list', items))
+        else:
+            para = []
+            while i < len(lines) and lines[i].strip() and (not para or not starts_block(lines[i])):
+                para.append(lines[i].strip())
+                i += 1
+            blocks.append(('p', ' '.join(para)))
+    return blocks
+
+
+def md_label(markup, *classes, **kw):
+    return Gtk.Label(label=markup, use_markup=True, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, xalign=0,
+                     selectable=True, css_classes=list(classes), **kw)
+
+
+def markdown_view(text):
+    """Markdown drawn as widgets: headings, paragraphs, nested and task lists, tables, code, quotes, links."""
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin_start=32, margin_end=32,
+                  margin_top=16, margin_bottom=32)
+    for block in md_blocks(text):
+        kind = block[0]
+        if kind == 'h':
+            box.append(md_label(md_inline(block[2]), f'title-{min(block[1], 4)}', margin_top=10 if block[1] > 1 else 0))
+        elif kind == 'p':
+            box.append(md_label(md_inline(block[1])))
+        elif kind == 'quote':
+            box.append(md_label(f'<i>{md_inline(block[1])}</i>', 'ccc-quote', 'dim-label'))
+        elif kind == 'hr':
+            box.append(Gtk.Separator(margin_top=6, margin_bottom=6))
+        elif kind == 'code':
+            code = Gtk.Label(label=block[1], xalign=0, selectable=True, css_classes=['monospace'])
+            box.append(Gtk.ScrolledWindow(child=code, vscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True,
+                                          css_classes=['ccc-code']))
+        elif kind == 'list':
+            items = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            for depth, marker, text_ in block[1]:
+                row = Gtk.Box(spacing=8, margin_start=8 + 22 * depth)
+                if m := re.match(r'\[([ xX])\]\s+(.*)', text_):
+                    marker, text_ = ('☑' if m.group(1) != ' ' else '☐'), m.group(2)
+                elif marker in '-*+':
+                    marker = '•' if depth % 2 == 0 else '◦'
+                row.append(Gtk.Label(label=marker, valign=Gtk.Align.START,
+                                     css_classes=['success' if marker == '☑' else 'dim-label']))
+                row.append(md_label(md_inline(text_), hexpand=True))
+                items.append(row)
+            box.append(items)
+        elif kind == 'table' and block[1]:
+            grid = Gtk.Grid(css_classes=['ccc-table'], halign=Gtk.Align.START)
+            for r, cells in enumerate(block[1]):
+                for c, cell in enumerate(cells):
+                    markup = f'<b>{md_inline(cell)}</b>' if r == 0 else md_inline(cell)
+                    grid.attach(md_label(markup, 'ccc-cell', *(['ccc-head'] if r == 0 else []), max_width_chars=48,
+                                         valign=Gtk.Align.FILL, vexpand=False), c, r, 1, 1)
+            box.append(grid)
+    return box
+
+
+class PlanView(Adw.Dialog):
+    """The chat's plan, as a preview or as its Markdown source (Ctrl+Shift+V); follows edits to the file."""
+
+    def __init__(self, win, path):
+        super().__init__(title='Plan', content_width=max(900, win.get_width() - 160),
+                         content_height=max(700, win.get_height() - 100))
+        self.win, self.path = win, path
+        self.stack = Gtk.Stack(vexpand=True)
+        self.views = {}
+        self.preview = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        self.stack.add_titled(self.preview, 'preview', 'Preview')
+        self.views['code'] = Gtk.TextView(editable=False, cursor_visible=False, monospace=True, wrap_mode=Gtk.WrapMode.WORD_CHAR,
+                                          left_margin=32, right_margin=32, top_margin=20, bottom_margin=24)
+        self.stack.add_titled(Gtk.ScrolledWindow(child=self.views['code'], hscrollbar_policy=Gtk.PolicyType.NEVER), 'code', 'Code')
+        self.stack.set_visible_child_name(win.state.get('plan_mode', 'preview'))
+        self.stack.connect('notify::visible-child-name',
+                           lambda *_: win.state.update(plan_mode=self.stack.get_visible_child_name()))
+        header = Adw.HeaderBar(title_widget=Gtk.StackSwitcher(stack=self.stack, tooltip_text='Preview / Code  (Ctrl+Shift+V)'))
+        edit = Gtk.Button(label='Open in VS Code', css_classes=['flat'])
+        edit.connect('clicked', lambda *_: subprocess.Popen(['code', path]))
+        header.pack_start(edit)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        box.append(label(os.path.basename(path), 'dim-label', 'caption', margin_start=32, margin_top=8))
+        box.append(self.stack)
+        view = Adw.ToolbarView(content=box)
+        view.add_top_bar(header)
+        self.set_child(view)
+        keys = Gtk.ShortcutController(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        keys.add_shortcut(shortcut('<Control><Shift>v', lambda: self.stack.set_visible_child_name(
+            'code' if self.stack.get_visible_child_name() == 'preview' else 'preview')))
+        keys.add_shortcut(shortcut('<Alt>p', self.close))
+        self.add_controller(keys)
+        self.monitor = Gio.File.new_for_path(path).monitor_file(Gio.FileMonitorFlags.NONE, None)
+        self.monitor.connect('changed', lambda *_: self.load())
+        self.load()
+
+    def load(self):
+        try:
+            with open(self.path, encoding='utf-8', errors='replace') as f:
+                text = f.read()
+        except OSError:
+            return
+        self.views['code'].get_buffer().set_text(text)
+        self.preview.set_child(markdown_view(text))
+
+
+class Page(Gtk.Paned):
+    """One chat: a terminal attached to its tmux session, with an optional shell under it."""
+
+    def __init__(self, win, slot, cwd):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, shrink_end_child=False, resize_end_child=False, wide_handle=True)
+        self.win, self.slot, self.cwd, self.shell, self.tabs = win, slot, cwd, None, None
+        self.chat = terminal(['tmux', 'attach-session', '-t', '=' + slot], cwd, lambda *_: win.page_gone(self))
+        newline = Gtk.ShortcutController(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        for accel in ('<Shift>Return', '<Alt>Return', '<Shift>KP_Enter', '<Alt>KP_Enter'):
+            newline.add_shortcut(shortcut(accel, lambda: self.chat.feed_child(b'\x1b[13;2u')))  # what Ghostty sends for Shift+Enter
+        self.chat.add_controller(newline)
+        self.set_start_child(self.chat)
+
+    def toggle_shell(self, key=False):
+        if self.shell is None:
+            self.build_shell()
+            self.set_end_child(self.shell)
+            if self.get_height() > 0:
+                self.set_position(self.get_height() - self.win.state.get('term', 260))
+            self.add_tab()
+        elif self.shell.get_visible() and (self.shell.get_focus_child() is not None or not key):
+            if self.chat.get_visible():
+                self.win.state['term'] = self.get_height() - self.get_position()
+            self.max_btn.set_active(False)
+            self.shell.set_visible(False)
+            self.chat.grab_focus()
+        else:
+            self.shell.set_visible(True)
+            self.current().term.grab_focus()
+
+    def build_shell(self):
+        """Terminal area. Tabs on top: one slim bar with the tabs and the buttons.
+        Tabs on the side: a panel right of the shells with the buttons over the tabs; it collapses to the buttons."""
+        self.order = []
+        self.tabs = Gtk.Stack(hexpand=True, vexpand=True)
+        self.strip = Gtk.Box(spacing=2, css_classes=['ccc-tabs'])
+        self.strip_scroll = Gtk.ScrolledWindow(child=self.strip, propagate_natural_height=True)
+        self.tools = Gtk.Box(spacing=2)
+        self.tools.append(flat_button('tab-new-symbolic', 'New tab  (Ctrl+Shift+T)', self.add_tab))
+        self.tools.append(flat_button('edit-find-symbolic', 'Find  (Ctrl+Shift+F)', self.open_find))
+        self.side_btn = flat_button('sidebar-show-right-symbolic', 'Tabs on the side / on top', self.flip_tabs, toggle=True)
+        self.tools.append(self.side_btn)
+        self.max_btn = flat_button('view-fullscreen-symbolic', 'Maximize / restore', self.maximize, toggle=True)
+        self.tools.append(self.max_btn)
+        self.tools.append(flat_button('pan-down-symbolic', 'Hide  (Alt+J)', lambda: self.toggle_shell()))
+        self.fold_btn = flat_button('go-next-symbolic', 'Collapse / expand the tabs', self.fold, toggle=True)
+        self.tools.append(self.fold_btn)
+        self.bar = Gtk.Box(spacing=2, css_classes=['ccc-termbar'])
+        self.bar_sep = Gtk.Separator()
+        self.panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, css_classes=['ccc-tabside'])
+
+        self.find = Gtk.SearchEntry(placeholder_text='Find', width_chars=22)
+        self.find.connect('search-changed', lambda *_: self.search(True))
+        self.find.connect('activate', lambda *_: self.search(True))
+        self.find.connect('previous-match', lambda *_: self.search(True))
+        self.find.connect('next-match', lambda *_: self.search(False))
+        self.find.connect('stop-search', lambda *_: self.close_find())
+        box = Gtk.Box(spacing=2, css_classes=['ccc-find', 'toolbar'])
+        box.append(self.find)
+        box.append(flat_button('go-up-symbolic', 'Previous match  (Enter)', lambda: self.search(True)))
+        box.append(flat_button('go-down-symbolic', 'Next match  (Ctrl+G)', lambda: self.search(False)))
+        box.append(flat_button('window-close-symbolic', 'Close  (Esc)', self.close_find))
+        self.find_bar = Gtk.Revealer(child=box, halign=Gtk.Align.END, valign=Gtk.Align.START, margin_end=16,
+                                     transition_type=Gtk.RevealerTransitionType.SLIDE_DOWN)
+        overlay = Gtk.Overlay(child=self.tabs)
+        overlay.add_overlay(self.find_bar)
+        body = Gtk.Box()
+        body.append(overlay)
+        body.append(self.panel)
+        self.shell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.shell.append(self.bar)
+        self.shell.append(self.bar_sep)
+        self.shell.append(body)
+        keys = Gtk.ShortcutController(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        for accel, fn in (('<Control><Shift>t', self.add_tab), ('<Control><Shift>w', lambda: self.close_tab(self.current())),
+                          ('<Control>Page_Up', lambda: self.cycle(-1)), ('<Control>Page_Down', lambda: self.cycle(1)),
+                          ('<Control><Shift>f', self.open_find)):
+            keys.add_shortcut(shortcut(accel, fn))
+        self.shell.add_controller(keys)
+        self.fold_btn.set_active(self.win.state.get('tabs_folded', False))
+        self.side_btn.set_active(self.win.state.get('tabs_side', False))
+        self.place_tabs()
+
+    def place_tabs(self):
+        side, folded = self.side_btn.get_active(), self.fold_btn.get_active()
+        for w in (self.strip_scroll, self.tools):
+            if w.get_parent():
+                w.get_parent().remove(w)
+        self.strip.set_orientation(Gtk.Orientation.VERTICAL if side else Gtk.Orientation.HORIZONTAL)
+        self.strip_scroll.set_policy(Gtk.PolicyType.NEVER if side else Gtk.PolicyType.AUTOMATIC,
+                                     Gtk.PolicyType.AUTOMATIC if side else Gtk.PolicyType.NEVER)
+        self.strip_scroll.set_hexpand(not side)
+        self.strip_scroll.set_vexpand(side)
+        self.tools.set_orientation(Gtk.Orientation.VERTICAL if side and folded else Gtk.Orientation.HORIZONTAL)
+        self.fold_btn.set_visible(side)
+        self.fold_btn.set_icon_name('go-previous-symbolic' if folded else 'go-next-symbolic')
+        if side:
+            self.panel.append(self.tools)
+            self.panel.append(self.strip_scroll)
+            self.strip_scroll.set_visible(not folded)
+            self.panel.set_size_request(-1 if folded else 200, -1)
+        else:
+            self.bar.append(self.strip_scroll)
+            self.bar.append(self.tools)
+            self.strip_scroll.set_visible(True)
+        self.bar.set_visible(not side)
+        self.bar_sep.set_visible(not side)
+        self.panel.set_visible(side)
+
+    def flip_tabs(self):
+        self.win.state['tabs_side'] = self.side_btn.get_active()
+        self.place_tabs()
+
+    def fold(self):
+        self.win.state['tabs_folded'] = self.fold_btn.get_active()
+        self.place_tabs()
+
+    def maximize(self):
+        self.chat.set_visible(not self.max_btn.get_active())
+        self.max_btn.set_icon_name('view-restore-symbolic' if self.max_btn.get_active() else 'view-fullscreen-symbolic')
+
+    def current(self):
+        return self.tabs.get_visible_child()
+
+    def add_tab(self, cwd=None):
+        """A shell in the folder Claude is in now; tabs opened earlier stay where they are."""
+        act = self.win.act
+        cwd = cwd or (act['cwd'] if act and act['slot'] == self.slot else self.cwd)
+        view = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        t = terminal([SHELL], cwd, lambda *_: self.close_tab(view),
+                     menu_items=[('New tab', self.add_tab), ('Rename tab', lambda: self.rename(view)),
+                                 ('Close tab', lambda: self.close_tab(view)),
+                                 ('Clear', lambda: (t.reset(True, True), t.feed_child(b'\x0c')))])
+        view.set_child(t)
+        view.term, view.cwd, view.renamed = t, cwd, False
+        view.name = label(os.path.basename(cwd) or cwd, ellipsize=Pango.EllipsizeMode.END, max_width_chars=18)
+        view.edit = Gtk.Entry(width_chars=10, css_classes=['ccc-tabedit'])
+        view.edit.connect('activate', lambda *_: self.renamed(view, True))
+        cancel = Gtk.ShortcutController()
+        cancel.add_shortcut(shortcut('Escape', lambda: self.renamed(view, False)))
+        view.edit.add_controller(cancel)
+        leave = Gtk.EventControllerFocus()
+        leave.connect('leave', lambda *_: self.renamed(view, True))
+        view.edit.add_controller(leave)
+        view.title = Gtk.Stack(hexpand=True)
+        view.title.add_child(view.name)
+        view.title.add_child(view.edit)
+        close = Gtk.Button(icon_name='window-close-symbolic', tooltip_text='Close tab  (Ctrl+Shift+W)',
+                           css_classes=['flat', 'circular'], valign=Gtk.Align.CENTER)
+        close.connect('clicked', lambda *_: self.close_tab(view))
+        view.tab = Gtk.Box(spacing=4, css_classes=['ccc-tab'], tooltip_text='Double-click to rename')
+        view.tab.append(view.title)
+        view.tab.append(close)
+        pick = Gtk.GestureClick(button=0)
+
+        def picked(gesture, n, *_):
+            if gesture.get_current_button() == 2:
+                self.close_tab(view)
+            elif n == 2:
+                self.rename(view)
+            elif view.title.get_visible_child() is not view.edit:
+                self.select(view)
+        pick.connect('released', picked)
+        view.tab.add_controller(pick)
+        t.connect('termprop-changed', lambda term, name: name == Vte.TERMPROP_CURRENT_DIRECTORY_URI and self.retitle(view))
+        self.order.append(view)
+        self.strip.append(view.tab)
+        self.tabs.add_child(view)
+        self.select(view)
+
+    def rename(self, view):
+        if self.fold_btn.get_active() and self.side_btn.get_active():
+            self.fold_btn.set_active(False)  # the name field lives in the tab list
+        self.select(view)
+        view.edit.set_text(view.name.get_label())
+        view.title.set_visible_child(view.edit)
+        view.edit.grab_focus()
+
+    def renamed(self, view, keep):
+        if view.title.get_visible_child() is not view.edit:
+            return
+        view.title.set_visible_child(view.name)
+        text = view.edit.get_text().strip()
+        if keep:
+            view.renamed = bool(text)
+            view.name.set_label(text or os.path.basename(view.cwd) or '/')
+        if view in self.order:
+            view.term.grab_focus()
+
+    def select(self, view):
+        if view not in self.order:
+            return
+        self.tabs.set_visible_child(view)
+        for v in self.order:
+            (v.tab.add_css_class if v is view else v.tab.remove_css_class)('active')
+        view.term.grab_focus()
+
+    def cycle(self, d):
+        if self.order:
+            self.select(self.order[(self.order.index(self.current()) + d) % len(self.order)])
+
+    def close_tab(self, view):
+        if view not in self.order:
+            return
+        i = self.order.index(view)
+        self.order.remove(view)
+        hang_up(view.term)
+        self.strip.remove(view.tab)
+        self.tabs.remove(view)
+        if self.order:
+            self.select(self.order[min(i, len(self.order) - 1)])
+        else:
+            self.drop_shell()
+
+    def retitle(self, view):
+        uri = view.term.ref_termprop_uri(Vte.TERMPROP_CURRENT_DIRECTORY_URI)
+        if uri and uri.get_path():
+            view.cwd = uri.get_path()
+            if not view.renamed:
+                view.name.set_label(os.path.basename(view.cwd) or '/')
+
+    def open_find(self):
+        self.find_bar.set_reveal_child(True)
+        self.find.grab_focus()
+
+    def search(self, back):
+        t = self.current().term
+        text = self.find.get_text()
+        if not text:
+            t.search_set_regex(None, 0)
+            return
+        t.search_set_regex(Vte.Regex.new_for_search(GLib.Regex.escape_string(text, -1), -1, 0x00000408), 0)  # caseless, multiline
+        t.search_set_wrap_around(True)
+        (t.search_find_previous if back else t.search_find_next)()
+
+    def close_find(self):
+        self.find_bar.set_reveal_child(False)
+        self.current().term.search_set_regex(None, 0)
+        self.current().term.grab_focus()
+
+    def drop_shell(self):
+        self.set_end_child(None)
+        self.shell = self.tabs = None
+        self.chat.set_visible(True)
+        self.chat.grab_focus()
+        self.win.sync_term()
+
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app):
+        self.state = read_json(STATE) or {}
+        super().__init__(application=app, title='CCC', default_width=self.state.get('width', 1500),
+                         default_height=self.state.get('height', 900))
+        if self.state.get('maximized'):
+            self.maximize()
+        self.pages, self.repos, self.act = {}, [], None
+        self.sig = self.diff_sig = self.team_sig = self.viewer_key = None
+        self.viewer, self.open_files, self.busy, self.again = None, set(), False, False
+        self.misses = 0
+
+        header = Adw.HeaderBar()
+        self.title = Adw.WindowTitle(title='CCC')
+        header.set_title_widget(self.title)
+        self.btn_projects = icon_button('sidebar-show-symbolic', 'Projects  (Alt+←)', self.layout, toggle=True)
+        header.pack_start(self.btn_projects)
+        header.pack_start(icon_button('tab-new-symbolic', 'New chat  (Alt+N)', self.new_chat))
+        header.pack_start(icon_button('document-open-recent-symbolic', 'Resume a past chat  (Alt+O)', self.resume_chat))
+        menu = Gio.Menu()
+        for text, action in (('New chat in folder…', 'folder'), ('Rename chat', 'rename'), ('Close chat', 'close-chat'),
+                             ('Keyboard shortcuts', 'help')):
+            menu.append(text, 'win.' + action)
+        for action, fn in (('folder', self.pick_folder), ('rename', self.rename), ('close-chat', self.close_chat),
+                           ('help', self.help)):
+            a = Gio.SimpleAction.new(action, None)
+            a.connect('activate', lambda *_, fn=fn: fn())
+            self.add_action(a)
+        header.pack_end(Gtk.MenuButton(icon_name='open-menu-symbolic', menu_model=menu, tooltip_text='Menu'))
+        self.btn_right = icon_button('sidebar-show-right-symbolic', 'Right pane  (Alt+→)', self.layout, toggle=True)
+        header.pack_end(self.btn_right)
+        self.btn_team = icon_button('system-users-symbolic', 'Teammates  (Alt+T)', self.layout, toggle=True)
+        self.btn_diff = icon_button('document-edit-symbolic', 'Changes  (Alt+D)', self.layout, toggle=True)
+        header.pack_end(self.btn_team)
+        header.pack_end(self.btn_diff)
+        self.syncing = False
+        self.btn_term = icon_button('utilities-terminal-symbolic', 'Terminal  (Alt+J)',
+                                    lambda: self.syncing or self.toggle_term(False), toggle=True)
+        header.pack_end(self.btn_term)
+
+        # left: projects
+        self.projects = Gtk.ListBox(css_classes=['navigation-sidebar'], activate_on_single_click=True)
+        self.projects.connect('row-activated', lambda _, row: self.open_session(row.session) if hasattr(row, 'session')
+                              else self.fold_project(row.root) if hasattr(row, 'root') else None)
+        self.projects.set_placeholder(label('No Claude chats running', 'dim-label', margin_start=12, margin_top=12))
+        folder = Gtk.Button(label='New chat in folder…', css_classes=['flat'], margin_start=6, margin_end=6,
+                            margin_top=6, margin_bottom=6)
+        folder.connect('clicked', lambda *_: self.pick_folder())
+        left_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.filter = Gtk.SearchEntry(placeholder_text='Filter chats', margin_start=8, margin_end=8, margin_top=8)
+        self.filter.connect('search-changed', lambda *_: self.redraw_projects())
+        left_body.append(self.filter)
+        left_body.append(scrolled(self.projects))
+        left_body.append(folder)
+        menu = Gio.Menu()
+        for title, action, choices in (('Sort', 'sort', SORTS), ('Show', 'show', SHOWS)):
+            section = Gio.Menu()
+            for value, text in choices:
+                section.append(text, f'win.{action}::{value}')
+            menu.append_section(title, section)
+            a = Gio.SimpleAction.new_stateful(action, GLib.VariantType('s'), GLib.Variant('s', self.state.get(action, choices[0][0])))
+            a.connect('change-state', self.set_order)
+            self.add_action(a)
+        menu.append_section(None, Gio.Menu())
+        menu.append('Finished worktrees last (PR merged)', 'win.finished-last')
+        a = Gio.SimpleAction.new_stateful('finished-last', None, GLib.Variant('b', self.state.get('finished-last', True)))
+        a.connect('change-state', self.set_order)
+        a.connect('activate', lambda a, _: a.change_state(GLib.Variant('b', not a.get_state().get_boolean())))
+        self.add_action(a)
+        head = Gtk.Box(spacing=4)
+        self.projects_title = label('Projects', 'heading', hexpand=True)
+        head.append(self.projects_title)
+        head.append(Gtk.MenuButton(icon_name='view-sort-descending-symbolic', menu_model=menu, tooltip_text='Sort and filter',
+                                   css_classes=['flat', 'circular']))
+        self.finished = set()
+        self.left = panel(head, left_body, lambda: self.btn_projects.set_active(False))
+
+        # middle: one page per chat
+        self.stack = Gtk.Stack(hexpand=True)
+        start = Gtk.Button(label='New chat', css_classes=['pill', 'suggested-action'], halign=Gtk.Align.CENTER)
+        start.connect('clicked', lambda *_: self.new_chat())
+        self.empty = Adw.StatusPage(icon_name='utilities-terminal-symbolic', title='No chat open',
+                                    description='Pick one in Projects, or start a new one.', child=start)
+        self.stack.add_child(self.empty)
+
+        # right: changes over teammates
+        self.diff_title = label('Changes', 'heading')
+        self.diff_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, margin_start=6, margin_end=6, margin_top=6)
+        diff_scroll = scrolled(self.diff_box)
+        self.diff = panel(self.diff_title, diff_scroll, lambda: self.btn_diff.set_active(False))
+        self.team_title = label('Teammates', 'heading')
+        self.team_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, margin_start=12, margin_end=12, margin_top=8)
+        self.team_stack = Gtk.Stack(vexpand=True)
+        self.team_stack.add_named(scrolled(self.team_list), 'list')
+        self.team = panel(self.team_title, self.team_stack, lambda: self.btn_team.set_active(False))
+        self.right = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL, start_child=self.diff, end_child=self.team, wide_handle=True,
+                               shrink_start_child=False, shrink_end_child=False, vexpand=True)
+        # with Changes and Teammates both hidden, the right pane shows their counts
+        stats = Gtk.ListBox(css_classes=['boxed-list'], selection_mode=Gtk.SelectionMode.NONE, valign=Gtk.Align.START,
+                            margin_start=12, margin_end=12, margin_top=12)
+        self.stat = {}
+        for key, title, button in (('diff', 'Changes', self.btn_diff), ('team', 'Teammates', self.btn_team)):
+            row = Adw.ActionRow(title=title, activatable=True, use_markup=False)
+            count = label('0', 'title-2')
+            row.add_suffix(count)
+            row.connect('activated', lambda *_, b=button: b.set_active(True))
+            stats.append(row)
+            self.stat[key] = (row, count)
+        self.overview = panel(label('Overview', 'heading'), stats, lambda: self.btn_right.set_active(False))
+        self.overview.set_vexpand(True)
+        self.side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.side.append(self.overview)
+        self.side.append(self.right)
+
+        self.inner = Gtk.Paned(start_child=self.stack, end_child=self.side, resize_end_child=False, wide_handle=True,
+                               shrink_start_child=False, shrink_end_child=False)
+        self.outer = Gtk.Paned(start_child=self.left, end_child=self.inner, resize_start_child=False, wide_handle=True,
+                               shrink_start_child=False)
+        self.outer.set_position(self.state.get('left', 280))
+        if 'split' in self.state:
+            self.right.set_position(self.state['split'])
+        self.inner.connect('notify::max-position', self.place_right)
+
+        self.toasts = Adw.ToastOverlay(child=self.outer)
+        view = Adw.ToolbarView(content=self.toasts)
+        view.add_top_bar(header)
+        self.set_content(view)
+
+        keys = Gtk.ShortcutController(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        for accel, fn in (('<Alt>Up', lambda: self.step(-1)), ('<Alt>Down', lambda: self.step(1)),
+                          ('<Alt>n', self.new_chat), ('<Alt>o', self.resume_chat), ('<Alt>x', self.close_chat),
+                          ('<Alt>r', self.rename), ('<Alt>j', lambda: self.toggle_term(True)), ('<Alt>Right', lambda: self.flip(self.btn_right)),
+                          ('<Alt>Left', lambda: self.flip(self.btn_projects)), ('<Alt>d', lambda: self.flip(self.btn_diff)),
+                          ('<Alt>t', lambda: self.flip(self.btn_team)), ('<Alt>h', self.help), ('<Alt>p', self.show_plan)):
+            keys.add_shortcut(shortcut(accel, fn))
+        self.add_controller(keys)
+        self.connect('close-request', self.save)
+        self.handles, self.handles_at, self.corner = [], 0.0, None
+        drag = Gtk.GestureDrag(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        drag.connect('drag-begin', self.corner_begin)
+        drag.connect('drag-update', self.corner_update)
+        self.add_controller(drag)
+        hover = Gtk.EventControllerMotion(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        hover.connect('motion', lambda _, x, y: self.corner_hover(x, y))
+        self.add_controller(hover)
+
+        shown = self.state.get('shown', {})
+        self.btn_projects.set_active(shown.get('projects', True))
+        self.btn_diff.set_active(shown.get('diff', True))
+        self.btn_team.set_active(shown.get('team', True))
+        self.btn_right.set_active(shown.get('right', True))
+        for button in (self.btn_diff, self.btn_team):  # opening a section opens the right pane too
+            button.connect('toggled', lambda b: b.get_active() and self.btn_right.set_active(True))
+        self.layout()
+        self.restore()
+        GLib.timeout_add_seconds(2, self.tick)
+        self.tick()
+        self.serve()
+
+    # ----- layout -----
+
+    def place_right(self, *_):
+        width = self.state.get('right', 440)
+        if self.inner.props.max_position > width + 200:
+            self.inner.disconnect_by_func(self.place_right)
+            self.inner.set_position(self.inner.props.max_position - width)
+            if 'split' not in self.state:
+                self.right.set_position(int(self.get_height() * 0.55))
+
+    def layout(self):
+        self.left.set_visible(self.btn_projects.get_active())
+        self.diff.set_visible(self.btn_diff.get_active())
+        self.team.set_visible(self.btn_team.get_active())
+        sections = self.btn_diff.get_active() or self.btn_team.get_active()
+        self.right.set_visible(sections)
+        self.overview.set_visible(not sections)
+        self.side.set_visible(self.btn_right.get_active())
+
+    def junction(self, x, y):
+        """Where a vertical and a horizontal divider meet near (x, y): their two (paned, handle) pairs, else None."""
+        if time.time() - self.handles_at > 0.5:
+            self.handles, todo = [], [self]
+            while todo:
+                w = todo.pop()
+                if isinstance(w, Gtk.Paned) and w.get_start_child():
+                    self.handles.append((w, w.get_start_child().get_next_sibling()))
+                child = w.get_first_child()
+                while child:
+                    todo.append(child)
+                    child = child.get_next_sibling()
+            self.handles_at = time.time()
+        near = {}
+        for p, h in self.handles:
+            ok, r = h.compute_bounds(self) if h.get_mapped() else (False, None)
+            if ok and r.get_x() - 6 <= x <= r.get_x() + r.get_width() + 6 and r.get_y() - 6 <= y <= r.get_y() + r.get_height() + 6:
+                near.setdefault(p.get_orientation(), (p, h))
+        return list(near.values()) if len(near) == 2 else None
+
+    def corner_begin(self, gesture, x, y):
+        self.corner = self.junction(x, y)
+        if self.corner:
+            gesture.set_state(Gtk.EventSequenceState.CLAIMED)  # ours, before either divider takes the drag alone
+            self.corner_from = [p.get_position() for p, _ in self.corner]
+        else:
+            gesture.set_state(Gtk.EventSequenceState.DENIED)
+
+    def corner_update(self, gesture, dx, dy):
+        if self.corner:
+            for (p, _), start in zip(self.corner, self.corner_from):
+                p.set_position(int(start + (dx if p.get_orientation() == Gtk.Orientation.HORIZONTAL else dy)))
+
+    def corner_hover(self, x, y):
+        hot = {h for _, h in self.junction(x, y) or ()}
+        for p, h in self.handles:
+            if (h in hot) != h.has_css_class('ccc-hot'):
+                (h.add_css_class if h in hot else h.remove_css_class)('ccc-hot')
+                h.set_cursor_from_name('move' if h in hot else
+                                       'col-resize' if p.get_orientation() == Gtk.Orientation.HORIZONTAL else 'row-resize')
+
+    def serve(self):
+        """A socket only this user can reach, for `ccc-term`: a chat reads and drives its own terminal tabs."""
+        try:
+            os.unlink(CONTROL)
+        except OSError:
+            pass
+        self.service = Gio.SocketService()
+        self.service.add_address(Gio.UnixSocketAddress.new(CONTROL), Gio.SocketType.STREAM, Gio.SocketProtocol.DEFAULT, None)
+        self.service.connect('incoming', self.incoming)
+        self.service.start()
+
+    def incoming(self, _, conn, __):
+        line = Gio.DataInputStream.new(conn.get_input_stream()).read_line_utf8(None)[0] or '{}'
+        try:
+            reply = self.control(json.loads(line))
+        except Exception as e:  # a bad request answers with its error, it must not take the window down
+            reply = {'error': f'{type(e).__name__}: {e}'}
+        conn.get_output_stream().write_all((json.dumps(reply) + '\n').encode(), None)
+        conn.close(None)
+        return True
+
+    def page_of(self, pids):
+        """The page of the chat whose Claude process is one of pids (the caller and its parents)."""
+        pids = set(pids)
+        for _, ss in self.repos:
+            for s in ss:
+                if s['pid'] in pids and s['slot'] in self.pages:
+                    return self.pages[s['slot']]
+        for slot, page in self.pages.items():  # session file not read yet: the slot's own processes
+            if pids & {int(p) for p in tmux('list-panes', '-s', '-t', '=' + slot, '-F', '#{pane_pid}').split()}:
+                return page
+        return None
+
+    def control(self, req):
+        page = self.page_of(req.get('pids', []))
+        if not page:
+            return {'error': 'this chat is not open in CCC'}
+        tabs = page.order if page.shell else []
+        cmd, n = req.get('cmd'), req.get('tab')
+        if cmd == 'list':
+            return {'shown': bool(page.shell and page.shell.get_visible()),
+                    'tabs': [{'tab': i + 1, 'title': v.name.get_label(), 'cwd': v.cwd, 'active': v is page.current(),
+                              'selection': v.term.get_has_selection()} for i, v in enumerate(tabs)]}
+        fresh = False
+        if cmd == 'run':
+            fresh = page.shell is None or bool(req.get('new'))
+            if page.shell is None:
+                page.toggle_shell()
+            elif req.get('new'):
+                page.add_tab(cwd=req.get('cwd'))
+            page.shell.set_visible(True)
+            if page is self.stack.get_visible_child():
+                self.sync_term()
+            tabs = page.order
+        if n is not None and not 1 <= n <= len(tabs):
+            return {'error': f'no tab {n}; this chat has {len(tabs)} terminal tab(s)'}
+        if not tabs:
+            return {'error': 'this chat has no terminal tabs open'}
+        view = tabs[n - 1] if n else page.current()
+        if cmd == 'selection' and not n and not view.term.get_has_selection():
+            view = next((v for v in tabs if v.term.get_has_selection()), view)
+        i = tabs.index(view) + 1
+        if cmd == 'read':
+            t = view.term
+            lines, row = int(req.get('lines', 200)), t.get_cursor_position()[1]
+            start = max(int(t.get_vadjustment().get_lower()), row - 4 * lines)  # rows; a long line wraps over several
+            text = t.get_text_range_format(Vte.Format.TEXT, start, 0, row, t.get_column_count() - 1)[0] or ''
+            return {'tab': i, 'title': view.name.get_label(), 'cwd': view.cwd,
+                    'text': '\n'.join(text.rstrip().split('\n')[-lines:])}
+        if cmd == 'selection':
+            text = view.term.get_text_selected(Vte.Format.TEXT) if view.term.get_has_selection() else ''
+            return {'tab': i, 'text': text} if text else {'error': 'nothing is selected in the terminal tabs'}
+        if cmd == 'run':
+            type_in(view.term, req['command'] + '\r', fresh)
+            return {'tab': i, 'title': view.name.get_label()}
+        return {'error': f'unknown command {cmd!r}'}
+
+    def flip(self, button):
+        button.set_active(not button.get_active())
+
+    def save(self, *_):
+        self.state.update(maximized=self.is_maximized(), shown={'projects': self.btn_projects.get_active(),
+                          'diff': self.btn_diff.get_active(), 'team': self.btn_team.get_active(),
+                          'right': self.btn_right.get_active()})
+        if not self.is_maximized():
+            self.state.update(width=self.get_width(), height=self.get_height())
+        if self.left.get_visible():
+            self.state['left'] = self.outer.get_position()
+        if self.side.get_visible():
+            self.state['right'] = self.inner.get_width() - self.inner.get_position()
+        if self.diff.get_visible() and self.team.get_visible():
+            self.state['split'] = self.right.get_position()
+        self.state['last'] = self.current_slot() or self.state.get('last')
+        os.makedirs(os.path.dirname(STATE), exist_ok=True)
+        with open(STATE, 'w') as f:
+            json.dump(self.state, f)
+        return False
+
+    # ----- chats -----
+
+    def restore(self):
+        for line in tmux('list-sessions', '-F', '#{session_name}\t#{session_path}').splitlines():
+            slot, _, path = line.partition('\t')
+            if slot.startswith(PREFIX):
+                self.pages[slot] = Page(self, slot, path or HOME)
+                self.stack.add_child(self.pages[slot])
+        last = self.pages.get(self.state.get('last')) or next(iter(self.pages.values()), None)
+        if last:
+            self.show_slot(last.slot, last.cwd)
+        elif os.getcwd() != HOME:
+            self.new_chat(cwd=os.getcwd())
+
+    def current_slot(self):
+        child = self.stack.get_visible_child()
+        return child.slot if isinstance(child, Page) else None
+
+    def current_cwd(self):
+        child = self.stack.get_visible_child()
+        return self.act['cwd'] if self.act else child.cwd if isinstance(child, Page) else HOME
+
+    def show_slot(self, slot, cwd):
+        page = self.pages.get(slot)
+        if not page:
+            page = self.pages[slot] = Page(self, slot, cwd)
+            self.stack.add_child(page)
+        self.stack.set_visible_child(page)
+        page.chat.grab_focus()
+        self.sync_term()
+        self.act = next((s for _, ss in self.repos for s in ss if s['slot'] == slot), None)
+        self.draw_title()
+        self.sig = None
+        self.tick()
+
+    def page_gone(self, page):
+        if self.pages.pop(page.slot, None) is None:
+            return
+        was_shown = self.stack.get_visible_child() is page
+        self.stack.remove(page)
+        if was_shown:
+            other = next(iter(self.pages.values()), None)
+            if other:
+                self.show_slot(other.slot, other.cwd)
+            else:
+                self.stack.set_visible_child(self.empty)
+                self.sync_term()
+                self.act = None
+                self.draw_title()
+        self.sig = None
+        self.tick()
+
+    def open_session(self, s):
+        if s['slot']:
+            self.show_slot(s['slot'], s['cwd'])
+        elif s.get('kind') == 'bg':
+            self.show_slot(new_slot(s['cwd'], f"claude attach {s.get('jobId') or s['sessionId']}", att=s['sessionId']), s['cwd'])
+        elif s['pane']:
+            self.show_slot(adopt(s['pane'], s['cwd']), s['cwd'])
+        else:
+            self.toast(f'{name_of(s)} runs in a terminal outside tmux: open it there')
+
+    def new_chat(self, cwd=None, args=''):
+        cwd = cwd or self.current_cwd()
+        self.show_slot(new_slot(cwd, f'{CLAUDE} {args}'.strip()), cwd)
+
+    def resume_chat(self):
+        self.new_chat(args='--resume')
+
+    def pick_folder(self):
+        def done(dialog, result):
+            try:
+                folder = dialog.select_folder_finish(result)
+            except GLib.Error:
+                return
+            self.new_chat(cwd=folder.get_path())
+        dialog = Gtk.FileDialog(title='Start a chat in…', initial_folder=Gio.File.new_for_path(self.current_cwd()))
+        dialog.select_folder(self, None, done)
+
+    def ring(self):
+        return [s for _, ss in self.repos for s in ss if s['slot'] or s['pane'] or s.get('kind') == 'bg']
+
+    def step(self, d):
+        ring = self.ring()
+        if ring:
+            ids = [s['sessionId'] for s in ring]
+            i = ids.index(self.act['sessionId']) if self.act and self.act['sessionId'] in ids else -1
+            self.open_session(ring[(i + d) % len(ring)])
+
+    def toggle_term(self, key):
+        child = self.stack.get_visible_child()
+        if isinstance(child, Page):
+            child.toggle_shell(key)
+        self.sync_term()
+
+    def sync_term(self):
+        """The terminal button is pressed while the shown chat's terminal is open."""
+        child = self.stack.get_visible_child()
+        on = isinstance(child, Page) and child.shell is not None and child.shell.get_visible()
+        if self.btn_term.get_active() != on:
+            self.syncing = True
+            self.btn_term.set_active(on)
+            self.syncing = False
+
+    def close_chat(self, s=None):
+        s = s or self.act
+        if not s:
+            self.toast('No chat to close')
+            return
+        body = ('Stops the background job.' if s.get('kind') == 'bg' else
+                'Ends the Claude process. Resume (Alt+O) can bring the conversation back.')
+        dialog = Adw.AlertDialog(heading=f'Close {name_of(s)}?', body=body)
+        dialog.add_response('cancel', 'Cancel')
+        dialog.add_response('close', 'Close')
+        dialog.set_response_appearance('close', Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_default_response('close')
+        dialog.set_close_response('cancel')
+        dialog.connect('response', lambda _, r: r == 'close' and self.do_close(s))
+        dialog.present(self)
+
+    def do_close(self, s):
+        if s.get('kind') == 'bg':
+            subprocess.run(['claude', 'stop', s.get('jobId') or s['sessionId']], capture_output=True)
+        elif is_live(s):
+            os.kill(s['pid'], signal.SIGTERM)
+        if s['slot']:
+            def kill():
+                tmux('kill-session', '-t', '=' + s['slot'])
+                return False
+            GLib.timeout_add(1500, kill)
+        self.toast(f'Closed {name_of(s)}')
+
+    def rename(self):
+        page = self.stack.get_visible_child()
+        if not self.act or not isinstance(page, Page):
+            self.toast('No chat to rename')
+            return
+        entry = Gtk.Entry(text=self.act.get('name') or '', activates_default=True)
+        dialog = Adw.AlertDialog(heading='Rename chat', extra_child=entry)
+        dialog.add_response('cancel', 'Cancel')
+        dialog.add_response('rename', 'Rename')
+        dialog.set_response_appearance('rename', Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response('rename')
+        dialog.set_close_response('cancel')
+
+        def done(_, response):
+            if response == 'rename' and entry.get_text().strip():
+                page.chat.feed_child(f'/rename {entry.get_text().strip()}\r'.encode())
+            page.chat.grab_focus()
+        dialog.connect('response', done)
+        dialog.present(self)
+
+    def show_plan(self):
+        path = plan_of(self.act) if self.act else None
+        if not path:
+            self.toast('This chat has no plan')
+            return
+        PlanView(self, path).present(self)
+
+    def help(self):
+        dialog = Adw.AlertDialog(heading='Keyboard shortcuts', body=HELP)
+        dialog.add_response('ok', 'OK')
+        dialog.present(self)
+
+    def toast(self, text):
+        self.toasts.add_toast(Adw.Toast(title=text, timeout=3))
+
+    # ----- refresh -----
+
+    def tick(self):
+        if self.busy:
+            self.again = True
+        else:
+            self.busy = True
+            threading.Thread(target=self.work, args=(self.current_slot(),), daemon=True).start()
+        return True
+
+    def work(self, slot):
+        repos = load()
+        act = next((s for _, ss in repos for s in ss if slot and s['slot'] == slot), None)
+        files = git_diff(act['cwd']) if act else []
+        view = None
+        if act and subprocess.run(['tmux', '-L', f"claude-swarm-{act['pid']}", 'has-session'],
+                                  capture_output=True).returncode == 0:
+            view = ('swarm', act['pid'])
+        elif act and act['slot'] and gather_mates(act):
+            view = ('slot', act['slot'])
+        finished = {root for root, _ in repos if finished_worktree(root)}
+        GLib.idle_add(self.apply, slot, repos, act, files, view, finished)
+
+    def apply(self, slot, repos, act, files, view, finished):
+        self.busy = False
+        self.finished = finished
+        # a session file caught mid-write reads as missing: skip one such refresh instead of dropping the chat
+        missed = (slot == self.current_slot() and not act and self.act is not None
+                  and self.act['slot'] == slot and self.misses == 0)
+        self.misses = 1 if missed else 0
+        if not missed:
+            self.repos = repos
+            if slot == self.current_slot():
+                self.act = act
+                self.draw_title()
+                self.draw_diff(files)
+                self.draw_team(view)
+                self.draw_stats(files)
+            self.draw_projects()
+        if self.again:
+            self.again = False
+            self.tick()
+        return False
+
+    def draw_title(self):
+        child = self.stack.get_visible_child()
+        if self.act:
+            title, cwd = name_of(self.act), self.act['cwd']
+        elif isinstance(child, Page):
+            title, cwd = 'New chat', child.cwd
+        else:
+            title, cwd = 'CCC', ''
+        self.title.set_title(title)
+        self.title.set_subtitle(cwd.replace(HOME, '~', 1))
+        self.set_title(f'{title} — CCC' if title != 'CCC' else 'CCC')
+
+    def set_order(self, action, value):
+        action.set_state(value)
+        self.state[action.get_name()] = value.unpack()
+        self.redraw_projects()
+
+    def fold_project(self, root):
+        folded = set(self.state.get('collapsed', []))
+        folded ^= {root}
+        self.state['collapsed'] = sorted(folded)
+        self.redraw_projects()
+
+    def redraw_projects(self):
+        self.sig = None
+        self.draw_projects()
+
+    def draw_projects(self):
+        slot = self.current_slot()
+        groups = arrange(self.repos, self.finished, self.state.get('sort', 'waiting'), self.state.get('show', 'all'),
+                         self.state.get('finished-last', True), self.filter.get_text())
+        folded = set(self.state.get('collapsed', []))
+        sig = (slot, folded, [(root, root in self.finished, [(s['sessionId'], name_of(s), where(s)) for s in ss])
+                              for root, ss in groups])
+        if sig == self.sig:
+            return
+        self.sig = sig
+        waiting = sum(1 for _, ss in self.repos for s in ss if s.get('status') == 'waiting')
+        self.projects_title.set_label(f'Projects · {waiting} waiting' if waiting else 'Projects')
+        self.projects.remove_all()
+        for root, ss in groups:
+            head = Gtk.Box(spacing=6, margin_top=10)
+            head.append(Gtk.Image(icon_name='pan-end-symbolic' if root in folded else 'pan-down-symbolic'))
+            head.append(label(os.path.basename(root) or root, 'heading', hexpand=True, ellipsize=Pango.EllipsizeMode.END,
+                              tooltip_text=root))
+            if root in folded:
+                if any(s.get('status') == 'waiting' for s in ss):
+                    head.append(label('●', 'warning', 'ccc-pulse', tooltip_text='A chat here is waiting for you'))
+                head.append(label(str(len(ss)), 'dim-label', 'caption'))
+            if root in self.finished:
+                head.add_css_class('dim-label')
+                head.append(label('merged', 'caption', 'success'))
+            add = Gtk.Button(icon_name='list-add-symbolic', tooltip_text=f'New chat in {os.path.basename(root)}',
+                             css_classes=['flat', 'circular'])
+            add.connect('clicked', lambda *_, root=root: self.new_chat(cwd=root))
+            head.append(add)
+            row = Gtk.ListBoxRow(child=head, selectable=False, tooltip_text='Click to fold / unfold')
+            row.root = root
+            self.projects.append(row)
+            for s in [] if root in folded else ss:
+                box = Gtk.Box(spacing=10)
+                status = s.get('status')
+                box.append(label('●', *{'waiting': ('warning', 'ccc-pulse'), 'busy': ('accent',)}.get(status, ('success',))))
+                text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True)
+                text.append(label(name_of(s), 'heading' if status == 'waiting' else 'body', ellipsize=Pango.EllipsizeMode.END))
+                text.append(label(where(s), 'dim-label', 'caption', ellipsize=Pango.EllipsizeMode.END))
+                box.append(text)
+                close = Gtk.Button(icon_name='window-close-symbolic', tooltip_text='Close chat',
+                                   css_classes=['flat', 'circular'], valign=Gtk.Align.CENTER)
+                close.connect('clicked', lambda *_, s=s: self.close_chat(s))
+                box.append(close)
+                row = Gtk.ListBoxRow(child=box, css_classes=['ccc-waiting'] if status == 'waiting' else [])
+                row.session = s
+                self.projects.append(row)
+                if slot and s['slot'] == slot:
+                    self.projects.select_row(row)
+
+    def draw_diff(self, files):
+        sig = [(f['path'], f['status'], f['lines']) for f in files]
+        if sig == self.diff_sig:
+            return
+        self.diff_sig = sig
+        self.diff_title.set_label(f'Changes · {len(files)}' if files else 'Changes')
+        while child := self.diff_box.get_first_child():
+            self.diff_box.remove(child)
+        if not files:
+            self.diff_box.append(label('Clean working tree' if self.act else 'No chat open', 'dim-label', margin_start=6))
+        for f in files:
+            row = Gtk.Box(spacing=8)
+            color = 'success' if f['status'] in ('U', 'A') else 'error' if f['status'] == 'D' else 'warning'
+            row.append(label(f['status'] or 'M', color, 'monospace'))
+            row.append(label(f['path'], hexpand=True, ellipsize=Pango.EllipsizeMode.START, tooltip_text=f['path']))
+            row.append(label(f"+{f['adds']}", 'success', 'monospace'))
+            row.append(label(f"−{f['dels']}", 'error', 'monospace'))
+            exp = Gtk.Expander(label_widget=row, expanded=f['path'] in self.open_files)
+            if exp.get_expanded():
+                exp.set_child(diff_view(f['lines']))
+
+            def toggled(exp, _, f=f):
+                if exp.get_expanded():
+                    self.open_files.add(f['path'])
+                    if not exp.get_child():
+                        exp.set_child(diff_view(f['lines']))
+                else:
+                    self.open_files.discard(f['path'])
+            exp.connect('notify::expanded', toggled)
+            self.diff_box.append(exp)
+
+    def draw_stats(self, files):
+        team = self.act['team'] if self.act else []
+        row, count = self.stat['diff']
+        count.set_label(str(len(files)))
+        row.set_subtitle(f"+{sum(f['adds'] for f in files)}  −{sum(f['dels'] for f in files)}" if files else 'clean')
+        row, count = self.stat['team']
+        count.set_label(str(len(team)))
+        row.set_subtitle(', '.join(m.get('name', '?') for m in team) or 'none')
+
+    def draw_team(self, view):
+        act = self.act
+        team = act['team'] if act else []
+        self.team_title.set_label(f'Teammates · {len(team)}' if team else 'Teammates')
+        if view:
+            if self.viewer_key != view:
+                self.drop_viewer()
+                kind, key = view
+                # a grouped session of its own: same windows, no status bar, gone when this view closes
+                own = ['set-option', 'status', 'off', ';', 'set-option', 'destroy-unattached', 'on', ';',
+                       'set-hook', 'window-resized', 'select-layout -E']  # share a height change among all teammates
+                server, name = self.view_name(view)
+                tmux(*server, 'kill-session', '-t', '=' + name)  # one left over from an earlier view
+                argv = (['tmux', *server, 'new-session', '-t', 'claude-swarm', '-s', name, ';', *own]
+                        if kind == 'swarm' else
+                        ['tmux', 'new-session', '-t', f'={key}', '-s', name, ';', *own, ';', 'select-window', '-t', 'team'])
+                self.viewer = terminal(argv, act['cwd'], lambda *_: self.drop_viewer(), font='Monospace 9')
+                self.viewer_key = view
+                self.team_stack.add_named(self.viewer, 'viewer')
+            self.team_stack.set_visible_child_name('viewer')
+            return
+        self.drop_viewer()
+        sig = [(m.get('name'), m.get('agentType'), m.get('backendType')) for m in team]
+        if sig == self.team_sig:
+            return
+        self.team_sig = sig
+        while child := self.team_list.get_first_child():
+            self.team_list.remove(child)
+        if not team:
+            self.team_list.append(label('No teammates', 'dim-label'))
+        for name, kind, backend in sig:
+            row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            row.append(label(name or '?'))
+            row.append(label(' · '.join(filter(None, (kind, backend))), 'dim-label', 'caption'))
+            self.team_list.append(row)
+        self.team_stack.set_visible_child_name('list')
+
+    def view_name(self, view):
+        kind, key = view
+        return (['-L', f'claude-swarm-{key}'], VIEW + 'swarm') if kind == 'swarm' else ([], VIEW + key[len(PREFIX):])
+
+    def drop_viewer(self):
+        if self.viewer is not None:
+            server, name = self.view_name(self.viewer_key)
+            tmux(*server, 'kill-session', '-t', '=' + name)
+            self.team_stack.remove(self.viewer)
+            self.viewer = self.viewer_key = None
+            self.team_stack.set_visible_child_name('list')
+
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id='local.ccc.App', flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+
+    def do_startup(self):
+        Adw.Application.do_startup(self)
+        Gtk.Window.set_default_icon_name('local.ccc.App')
+        css = Gtk.CssProvider()
+        css.load_from_string('''
+            vte-terminal { padding: 4px 8px; }
+            .ccc-termbar { padding: 2px 4px; }
+            .ccc-termbar button { min-height: 26px; min-width: 26px; padding: 0 4px; }
+            .ccc-tabs { padding: 0 2px; }
+            .ccc-tabside { border-left: 1px solid alpha(currentColor, 0.12); padding: 4px; }
+            .ccc-tabedit { min-height: 20px; padding: 0 4px; }
+            .ccc-code { background: #26262b; border-radius: 8px; padding: 10px 14px; }
+            .ccc-quote { border-left: 3px solid alpha(currentColor, 0.3); padding-left: 12px; }
+            .ccc-table { border: 1px solid alpha(currentColor, 0.15); border-radius: 6px; }
+            .ccc-cell { padding: 6px 10px; border-right: 1px solid alpha(currentColor, 0.1);
+                        border-bottom: 1px solid alpha(currentColor, 0.1); }
+            .ccc-head { background: alpha(currentColor, 0.06); }
+            paned > separator { min-width: 6px; min-height: 6px; background: alpha(currentColor, 0.12); box-shadow: none;
+                                transition: background 120ms ease-out; }
+            paned > separator:hover, paned > separator.ccc-hot { background: @accent_bg_color; }
+            row.ccc-waiting { background: alpha(@warning_color, 0.16); box-shadow: inset 3px 0 @warning_color; }
+            row.ccc-waiting:selected { background: alpha(@warning_color, 0.26); }
+            @keyframes ccc-pulse { from { opacity: 1; } to { opacity: 0.2; } }
+            .ccc-pulse { animation: ccc-pulse 0.8s ease-in-out infinite alternate; }
+            .ccc-tab { border-radius: 6px; padding: 1px 2px 1px 10px; }
+            .ccc-tab:hover { background: alpha(currentColor, 0.07); }
+            .ccc-tab.active { background: alpha(currentColor, 0.15); }
+            .ccc-tab button { min-height: 20px; min-width: 20px; padding: 0; }
+            .ccc-find { margin-top: 6px; padding: 4px; border-radius: 10px; background: @popover_bg_color;
+                        box-shadow: 0 2px 8px alpha(black, 0.4); }
+        ''')
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    def do_activate(self):
+        (self.get_active_window() or Window(self)).present()
+
+
+if __name__ == '__main__':
+    App().run(None)
