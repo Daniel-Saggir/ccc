@@ -218,6 +218,25 @@ def worktrees(main):
     return trees
 
 
+# build output and lock/log files stay per worktree
+NOT_LINKED = re.compile(r'(^|/)(dist|build|coverage|\.cache)/$|\.(lock|log)$')
+
+
+def link_ignored(main, path):
+    """Symlink into a new worktree what git ignores in the main checkout, which a worktree starts without."""
+    listed = subprocess.run(['git', '-C', main, 'ls-files', '--others', '--ignored', '--exclude-standard', '--directory'],
+                            capture_output=True, text=True).stdout
+    for entry in listed.splitlines():
+        source = os.path.join(main, entry.rstrip('/'))
+        # a folder holding the worktrees (.claude/worktrees, or all of .claude) would link the worktree into itself
+        if NOT_LINKED.search(entry) or (path + '/').startswith(source + '/'):
+            continue
+        target = os.path.join(path, entry.rstrip('/'))
+        if not os.path.lexists(target):
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            os.symlink(source, target)
+
+
 _prs, _asking = {}, set()
 FAILED = {'FAILURE', 'ERROR', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE'}
 
@@ -1480,58 +1499,27 @@ class Window(Adw.ApplicationWindow):
         self.pick_folder('New worktree of the repo in…', start)
 
     def new_worktree(self, root):
-        """`claude --worktree NAME` makes the worktree (.claude/worktrees/NAME) and starts the chat in it.
-        The repo's setup command (remembered per repo) then runs in a terminal tab inside the new worktree."""
-        setups = self.state.setdefault('setup', {})
-        name = Gtk.Entry(placeholder_text='Name (empty: Claude picks one)', activates_default=True)
-        setup = Gtk.Entry(text=setups.get(root, ''), placeholder_text='Setup command (optional)', activates_default=True)
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        box.append(name)
-        box.append(setup)
-        box.append(label('The setup command runs in a terminal tab inside the new worktree. '
-                         '$CCC_MAIN is the main checkout.', 'dim-label', 'caption', wrap=True, xalign=0))
-        dialog = Adw.AlertDialog(heading=f'New worktree of {os.path.basename(root)}', extra_child=box)
-        dialog.add_response('cancel', 'Cancel')
-        dialog.add_response('open', 'Open')
-        dialog.set_response_appearance('open', Adw.ResponseAppearance.SUGGESTED)
-        dialog.set_default_response('open')
-        dialog.set_close_response('cancel')
-
-        def done(_, response):
-            if response != 'open':
-                return
-            text, command = name.get_text().strip(), setup.get_text().strip()
-            setups[root] = command
-            before = {path for path, _ in worktrees(root)}
-            # the name names both the worktree and the chat
-            named = f' {shlex.quote(text)} --name {shlex.quote(text)}' if text else ''
-            slot = self.new_chat(cwd=root, args='--worktree' + named)
-            if command:
-                self.setup_when_ready(slot, root, before, command)
-        dialog.connect('response', done)
-        dialog.present(self)
-
-    def setup_when_ready(self, slot, main, before, command):
-        """Waits (up to 2 minutes) for the chat's new worktree, then runs command in a new terminal tab there."""
-        deadline = time.time() + 120
-
-        def check():
-            page = self.pages.get(slot)
-            if not page or time.time() > deadline:
-                return False
-            new = [path for path, _ in worktrees(main) if path not in before]
-            if not new:
-                return True
-            if page.shell is None:
-                page.toggle_shell()
+        """A worktree in .claude/worktrees/NAME (where `claude --worktree` puts them) on branch NAME: the existing
+        branch, else a new one from origin's default branch. What git ignores is linked in before Claude starts,
+        so the chat gets the repo's .claude/ settings, CLAUDE.md files, config overrides and node_modules."""
+        def start(name):
+            name = name or 'wt-' + uuid.uuid4().hex[:6]
+            path = os.path.join(root, '.claude', 'worktrees', name)
+            git = ['git', '-C', root]
+            if subprocess.run([*git, 'rev-parse', '--verify', '--quiet', f'refs/heads/{name}'], capture_output=True).returncode == 0:
+                add = [*git, 'worktree', 'add', path, name]
             else:
-                page.add_tab(cwd=new[0])
-            page.shell.set_visible(True)
-            if page is self.stack.get_visible_child():
-                self.sync_term()
-            type_in(page.order[-1].term, f'cd {shlex.quote(new[0])} && export CCC_MAIN={shlex.quote(main)} && {command}\r', True)
-            return False
-        GLib.timeout_add_seconds(1, check)
+                # ponytail: no fetch first, so the base is origin's default branch as of the last fetch
+                base = subprocess.run([*git, 'symbolic-ref', '--short', 'refs/remotes/origin/HEAD'],
+                                      capture_output=True, text=True).stdout.strip() or 'HEAD'
+                add = [*git, 'worktree', 'add', '--no-track', '-b', name, path, base]
+            r = subprocess.run(add, capture_output=True, text=True)
+            if r.returncode:
+                self.toast((r.stderr.strip().splitlines() or ['git worktree add failed'])[-1].removeprefix('fatal: '))
+                return
+            link_ignored(root, path)
+            self.new_chat(cwd=path, args=f'--name {shlex.quote(name)}')
+        self.ask(f'New worktree of {os.path.basename(root)}', 'Open', 'Name or existing branch (empty: a random name)', start)
 
     def delete_worktrees(self, roots):
         """Close the worktrees' chats, then remove them; one with uncommitted or untracked files is skipped."""
@@ -1722,8 +1710,10 @@ class Window(Adw.ApplicationWindow):
             if repo not in folded:
                 rows += [(root, ss, True, ss) for root, ss in trees[1:]]
         for root, ss, worktree, under in rows:
+            # a tree: the repo, then its own chats and its worktrees one step in, a worktree's chats two steps in
             indent = 18 if worktree else 0
-            head = Gtk.Box(spacing=6, margin_top=4 if worktree else 10, margin_start=indent)
+            head = Gtk.Box(spacing=6, margin_top=4 if worktree else 10, margin_start=indent,
+                           css_classes=['ccc-branch'] if worktree else [])
             head.append(Gtk.Image(icon_name='pan-end-symbolic' if root in folded else 'pan-down-symbolic'))
             head.append(label(os.path.basename(root) or root, 'heading', *([] if under else ['dim-label']), hexpand=True,
                               ellipsize=Pango.EllipsizeMode.END, tooltip_text=root))
@@ -1764,7 +1754,7 @@ class Window(Adw.ApplicationWindow):
             row.root = root
             self.projects.append(row)
             for s in [] if root in folded else ss:
-                box = Gtk.Box(spacing=10, margin_start=indent)
+                box = Gtk.Box(spacing=10, margin_start=indent + 18, css_classes=['ccc-branch'])
                 status = s.get('status')
                 box.append(label('●', *{'waiting': ('warning', 'ccc-pulse'), 'busy': ('accent',)}.get(status, ('success',))))
                 text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True)
@@ -1902,6 +1892,7 @@ class App(Adw.Application):
             paned > separator { min-width: 6px; min-height: 6px; background: alpha(currentColor, 0.12); box-shadow: none;
                                 transition: background 120ms ease-out; }
             paned > separator:hover, paned > separator.ccc-hot { background: @accent_bg_color; }
+            .ccc-branch { border-left: 1px solid alpha(currentColor, 0.18); padding-left: 8px; }
             row.ccc-waiting { background: alpha(@warning_color, 0.16); box-shadow: inset 3px 0 @warning_color; }
             row.ccc-waiting:selected { background: alpha(@warning_color, 0.26); }
             @keyframes ccc-pulse { from { opacity: 1; } to { opacity: 0.2; } }
