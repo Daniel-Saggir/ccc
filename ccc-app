@@ -1508,6 +1508,8 @@ class Window(Adw.ApplicationWindow):
             git = ['git', '-C', root]
             if subprocess.run([*git, 'rev-parse', '--verify', '--quiet', f'refs/heads/{name}'], capture_output=True).returncode == 0:
                 add = [*git, 'worktree', 'add', path, name]
+            elif subprocess.run([*git, 'rev-parse', '--verify', '--quiet', 'HEAD'], capture_output=True).returncode:
+                add = [*git, 'worktree', 'add', '--orphan', '-b', name, path]  # a repo with no commits yet
             else:
                 # ponytail: no fetch first, so the base is origin's default branch as of the last fetch
                 base = subprocess.run([*git, 'symbolic-ref', '--short', 'refs/remotes/origin/HEAD'],
