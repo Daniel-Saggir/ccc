@@ -74,6 +74,20 @@ def repo_root(cwd):
     return _roots[cwd]
 
 
+_mains = {}
+
+
+def main_checkout(root):
+    """A worktree's main checkout (the folder holding the shared .git), else root itself."""
+    if root not in _mains:
+        common = ''
+        if os.path.isfile(os.path.join(root, '.git')):  # a worktree's .git is a file (a submodule's too)
+            common = subprocess.run(['git', '-C', root, 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+                                    capture_output=True, text=True).stdout.strip()
+        _mains[root] = os.path.dirname(common) if os.path.basename(common) == '.git' else root
+    return _mains[root]
+
+
 def stat(pid):
     try:
         with open(f'/proc/{pid}/stat') as f:
@@ -948,14 +962,14 @@ class Window(Adw.ApplicationWindow):
         header.set_title_widget(self.title)
         self.btn_projects = icon_button('sidebar-show-symbolic', 'Projects  (Alt+←)', self.layout, toggle=True)
         header.pack_start(self.btn_projects)
-        header.pack_start(icon_button('tab-new-symbolic', 'New chat  (Alt+N)', self.new_chat))
+        header.pack_start(icon_button('tab-new-symbolic', 'New chat  (Alt+N)', self.new_named_chat))
         header.pack_start(icon_button('document-open-recent-symbolic', 'Resume a past chat  (Alt+O)', self.resume_chat))
         menu = Gio.Menu()
-        for text, action in (('New chat in folder…', 'folder'), ('Rename chat', 'rename'), ('Close chat', 'close-chat'),
-                             ('Keyboard shortcuts', 'help')):
+        for text, action in (('New chat in folder…', 'folder'), ('New worktree in folder…', 'worktree-folder'),
+                             ('Rename chat', 'rename'), ('Close chat', 'close-chat'), ('Keyboard shortcuts', 'help')):
             menu.append(text, 'win.' + action)
-        for action, fn in (('folder', self.pick_folder), ('rename', self.rename), ('close-chat', self.close_chat),
-                           ('help', self.help)):
+        for action, fn in (('folder', self.pick_folder), ('worktree-folder', self.pick_worktree_repo), ('rename', self.rename),
+                           ('close-chat', self.close_chat), ('help', self.help)):
             a = Gio.SimpleAction.new(action, None)
             a.connect('activate', lambda *_, fn=fn: fn())
             self.add_action(a)
@@ -979,12 +993,16 @@ class Window(Adw.ApplicationWindow):
         folder = Gtk.Button(label='New chat in folder…', css_classes=['flat'], margin_start=6, margin_end=6,
                             margin_top=6, margin_bottom=6)
         folder.connect('clicked', lambda *_: self.pick_folder())
+        worktree_folder = Gtk.Button(label='New worktree in folder…', css_classes=['flat'], margin_start=6, margin_end=6,
+                                     margin_bottom=6)
+        worktree_folder.connect('clicked', lambda *_: self.pick_worktree_repo())
         left_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.filter = Gtk.SearchEntry(placeholder_text='Filter chats', margin_start=8, margin_end=8, margin_top=8)
         self.filter.connect('search-changed', lambda *_: self.redraw_projects())
         left_body.append(self.filter)
         left_body.append(scrolled(self.projects))
         left_body.append(folder)
+        left_body.append(worktree_folder)
         menu = Gio.Menu()
         for title, action, choices in (('Sort', 'sort', SORTS), ('Show', 'show', SHOWS)):
             section = Gio.Menu()
@@ -1011,7 +1029,7 @@ class Window(Adw.ApplicationWindow):
         # middle: one page per chat
         self.stack = Gtk.Stack(hexpand=True)
         start = Gtk.Button(label='New chat', css_classes=['pill', 'suggested-action'], halign=Gtk.Align.CENTER)
-        start.connect('clicked', lambda *_: self.new_chat())
+        start.connect('clicked', lambda *_: self.new_named_chat())
         self.empty = Adw.StatusPage(icon_name='utilities-terminal-symbolic', title='No chat open',
                                     description='Pick one in Projects, or start a new one.', child=start)
         self.stack.add_child(self.empty)
@@ -1061,7 +1079,7 @@ class Window(Adw.ApplicationWindow):
 
         keys = Gtk.ShortcutController(propagation_phase=Gtk.PropagationPhase.CAPTURE)
         for accel, fn in (('<Alt>Up', lambda: self.step(-1)), ('<Alt>Down', lambda: self.step(1)),
-                          ('<Alt>n', self.new_chat), ('<Alt>o', self.resume_chat), ('<Alt>x', self.close_chat),
+                          ('<Alt>n', self.new_named_chat), ('<Alt>o', self.resume_chat), ('<Alt>x', self.close_chat),
                           ('<Alt>r', self.rename), ('<Alt>j', lambda: self.toggle_term(True)), ('<Alt>Right', lambda: self.flip(self.btn_right)),
                           ('<Alt>Left', lambda: self.flip(self.btn_projects)), ('<Alt>d', lambda: self.flip(self.btn_diff)),
                           ('<Alt>t', lambda: self.flip(self.btn_team)), ('<Alt>h', self.help), ('<Alt>p', self.show_plan)):
@@ -1314,17 +1332,36 @@ class Window(Adw.ApplicationWindow):
         cwd = cwd or self.current_cwd()
         self.show_slot(new_slot(cwd, f'{CLAUDE} {args}'.strip()), cwd)
 
+    def new_named_chat(self, cwd=None):
+        cwd = cwd or self.current_cwd()
+        self.ask(f'New chat in {os.path.basename(cwd) or cwd}', 'Start', 'Name (empty: none)',
+                 lambda name: self.new_chat(cwd=cwd, args=f'--name {shlex.quote(name)}' if name else ''))
+
+    def ask(self, heading, action, placeholder, then, text=''):
+        """A dialog with one text field: then(text) runs on the action button or Enter, empty text included."""
+        entry = Gtk.Entry(text=text, placeholder_text=placeholder, activates_default=True)
+        dialog = Adw.AlertDialog(heading=heading, extra_child=entry)
+        dialog.add_response('cancel', 'Cancel')
+        dialog.add_response('ok', action)
+        dialog.set_response_appearance('ok', Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response('ok')
+        dialog.set_close_response('cancel')
+        dialog.connect('response', lambda _, response: response == 'ok' and then(entry.get_text().strip()))
+        dialog.present(self)
+
     def resume_chat(self):
         self.new_chat(args='--resume')
 
-    def pick_folder(self):
+    def pick_folder(self, title='Start a chat in…', start=None):
+        start = start or (lambda path: self.new_named_chat(cwd=path))
+
         def done(dialog, result):
             try:
                 folder = dialog.select_folder_finish(result)
             except GLib.Error:
                 return
-            self.new_chat(cwd=folder.get_path())
-        dialog = Gtk.FileDialog(title='Start a chat in…', initial_folder=Gio.File.new_for_path(self.current_cwd()))
+            start(folder.get_path())
+        dialog = Gtk.FileDialog(title=title, initial_folder=Gio.File.new_for_path(self.current_cwd()))
         dialog.select_folder(self, None, done)
 
     def ring(self):
@@ -1380,25 +1417,74 @@ class Window(Adw.ApplicationWindow):
             GLib.timeout_add(1500, kill)
         self.toast(f'Closed {name_of(s)}')
 
-    def rename(self):
-        page = self.stack.get_visible_child()
-        if not self.act or not isinstance(page, Page):
-            self.toast('No chat to rename')
+    def rename(self, s=None):
+        s = s or self.act
+        page = self.pages.get(s['slot']) if s and s['slot'] else None
+        if not page:
+            self.toast('No chat to rename' if not s else f'Open {name_of(s)} first, then rename it')
             return
-        entry = Gtk.Entry(text=self.act.get('name') or '', activates_default=True)
-        dialog = Adw.AlertDialog(heading='Rename chat', extra_child=entry)
+
+        def done(name):
+            if name:
+                page.chat.feed_child(f'/rename {name}\r'.encode())
+            if page is self.stack.get_visible_child():
+                page.chat.grab_focus()
+        self.ask('Rename chat', 'Rename', 'Name', done, text=s.get('name') or '')
+
+    def pick_worktree_repo(self):
+        def start(path):
+            root = repo_root(path)
+            # only a main checkout: its .git is a folder (a worktree's is a file, a plain folder has none)
+            if not os.path.isdir(os.path.join(root, '.git')):
+                self.toast(f'{os.path.basename(path)} is not a git repo\'s main checkout')
+                return
+            self.new_worktree(root)
+        self.pick_folder('New worktree of the repo in…', start)
+
+    def new_worktree(self, root):
+        """`claude --worktree NAME` makes the worktree (.claude/worktrees/NAME) and starts the chat in it."""
+        def start(name):
+            # the name names both the worktree and the chat
+            named = f' {shlex.quote(name)} --name {shlex.quote(name)}' if name else ''
+            self.new_chat(cwd=root, args='--worktree' + named)
+        self.ask(f'New worktree of {os.path.basename(root)}', 'Open', 'Name (empty: Claude picks one)', start)
+
+    def delete_worktree(self, root):
+        chats = next((ss for r, ss in self.repos if r == root), [])
+        dialog = Adw.AlertDialog(heading=f'Delete worktree {os.path.basename(root)}?',
+                                 body=f'Closes its {len(chats)} chat(s) and removes {root}. '
+                                      'Refused if it has uncommitted or untracked files. The branch is kept.')
         dialog.add_response('cancel', 'Cancel')
-        dialog.add_response('rename', 'Rename')
-        dialog.set_response_appearance('rename', Adw.ResponseAppearance.SUGGESTED)
-        dialog.set_default_response('rename')
+        dialog.add_response('delete', 'Delete')
+        dialog.set_response_appearance('delete', Adw.ResponseAppearance.DESTRUCTIVE)
         dialog.set_close_response('cancel')
 
         def done(_, response):
-            if response == 'rename' and entry.get_text().strip():
-                page.chat.feed_child(f'/rename {entry.get_text().strip()}\r'.encode())
-            page.chat.grab_focus()
+            if response != 'delete':
+                return
+            # checked before closing the chats, so a refused delete leaves them running
+            if subprocess.run(['git', '-C', root, 'status', '--porcelain'], capture_output=True, text=True).stdout.strip():
+                self.toast(f'{os.path.basename(root)} has uncommitted changes: not deleted')
+                return
+            for s in chats:
+                self.do_close(s)
+            GLib.timeout_add(2000, self.remove_worktree, root)  # after do_close has killed the chats' tmux sessions
         dialog.connect('response', done)
         dialog.present(self)
+
+    def remove_worktree(self, root):
+        if not os.path.isdir(root):  # Claude removed it itself on exit
+            self.toast(f'Deleted worktree {os.path.basename(root)}')
+            return False
+        main = main_checkout(root)
+        # Claude Code locks the worktrees it makes; unlocking is safe, `remove` without --force still keeps a dirty tree
+        subprocess.run(['git', '-C', main, 'worktree', 'unlock', root], capture_output=True)
+        r = subprocess.run(['git', '-C', main, 'worktree', 'remove', root], capture_output=True, text=True)
+        self.toast(f'Deleted worktree {os.path.basename(root)}' if r.returncode == 0 else
+                   (r.stderr.strip().splitlines() or ['git worktree remove failed'])[-1].removeprefix('fatal: '))
+        self.sig = None
+        self.tick()
+        return False
 
     def show_plan(self):
         path = plan_of(self.act) if self.act else None
@@ -1499,33 +1585,58 @@ class Window(Adw.ApplicationWindow):
         waiting = sum(1 for _, ss in self.repos for s in ss if s.get('status') == 'waiting')
         self.projects_title.set_label(f'Projects · {waiting} waiting' if waiting else 'Projects')
         self.projects.remove_all()
+        repos = {}  # main checkout -> [(root, chats)]: the repo itself, then its worktrees
         for root, ss in groups:
-            head = Gtk.Box(spacing=6, margin_top=10)
+            repos.setdefault(main_checkout(root), []).append((root, ss))
+        rows = []
+        for repo, trees in repos.items():
+            own = next((ss for root, ss in trees if root == repo), [])
+            trees = [(repo, own)] + [(root, ss) for root, ss in trees if root != repo]
+            rows.append((repo, own, False, [s for _, ss in trees for s in ss]))
+            if repo not in folded:
+                rows += [(root, ss, True, ss) for root, ss in trees[1:]]
+        for root, ss, worktree, under in rows:
+            indent = 18 if worktree else 0
+            head = Gtk.Box(spacing=6, margin_top=4 if worktree else 10, margin_start=indent)
             head.append(Gtk.Image(icon_name='pan-end-symbolic' if root in folded else 'pan-down-symbolic'))
             head.append(label(os.path.basename(root) or root, 'heading', hexpand=True, ellipsize=Pango.EllipsizeMode.END,
                               tooltip_text=root))
             if root in folded:
-                if any(s.get('status') == 'waiting' for s in ss):
+                if any(s.get('status') == 'waiting' for s in under):
                     head.append(label('●', 'warning', 'ccc-pulse', tooltip_text='A chat here is waiting for you'))
-                head.append(label(str(len(ss)), 'dim-label', 'caption'))
+                head.append(label(str(len(under)), 'dim-label', 'caption'))
             if root in self.finished:
                 head.add_css_class('dim-label')
                 head.append(label('merged', 'caption', 'success'))
             add = Gtk.Button(icon_name='list-add-symbolic', tooltip_text=f'New chat in {os.path.basename(root)}',
                              css_classes=['flat', 'circular'])
-            add.connect('clicked', lambda *_, root=root: self.new_chat(cwd=root))
+            add.connect('clicked', lambda *_, root=root: self.new_named_chat(cwd=root))
             head.append(add)
+            if worktree:
+                tree = Gtk.Button(icon_name='user-trash-symbolic', tooltip_text=f'Delete worktree {os.path.basename(root)}',
+                                  css_classes=['flat', 'circular'])
+                tree.connect('clicked', lambda *_, root=root: self.delete_worktree(root))
+                head.append(tree)
+            elif os.path.isdir(os.path.join(root, '.git')):
+                tree = Gtk.Button(icon_name='folder-new-symbolic', tooltip_text=f'New chat in a new worktree of {os.path.basename(root)}',
+                                  css_classes=['flat', 'circular'])
+                tree.connect('clicked', lambda *_, root=root: self.new_worktree(root))
+                head.append(tree)
             row = Gtk.ListBoxRow(child=head, selectable=False, tooltip_text='Click to fold / unfold')
             row.root = root
             self.projects.append(row)
             for s in [] if root in folded else ss:
-                box = Gtk.Box(spacing=10)
+                box = Gtk.Box(spacing=10, margin_start=indent)
                 status = s.get('status')
                 box.append(label('●', *{'waiting': ('warning', 'ccc-pulse'), 'busy': ('accent',)}.get(status, ('success',))))
                 text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True)
                 text.append(label(name_of(s), 'heading' if status == 'waiting' else 'body', ellipsize=Pango.EllipsizeMode.END))
                 text.append(label(where(s), 'dim-label', 'caption', ellipsize=Pango.EllipsizeMode.END))
                 box.append(text)
+                edit = Gtk.Button(icon_name='document-edit-symbolic', tooltip_text='Rename chat',
+                                  css_classes=['flat', 'circular'], valign=Gtk.Align.CENTER)
+                edit.connect('clicked', lambda *_, s=s: self.rename(s))
+                box.append(edit)
                 close = Gtk.Button(icon_name='window-close-symbolic', tooltip_text='Close chat',
                                    css_classes=['flat', 'circular'], valign=Gtk.Align.CENTER)
                 close.connect('clicked', lambda *_, s=s: self.close_chat(s))
