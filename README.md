@@ -1,0 +1,82 @@
+# CCC
+
+A desktop app (GTK 4 / libadwaita) for running several Claude Code chats side by side:
+projects on the left, the chat (with terminal tabs under it) in the middle, the chat's
+changes and teammates on the right.
+
+Every chat runs in its own tmux session (`ccc-app-*`), so closing the window leaves the
+chats running and the next launch shows them again.
+
+## Install
+
+Ubuntu 24.04+, with [Claude Code](https://claude.com/claude-code) on `PATH`.
+
+```bash
+git clone git@github.com:Daniel-Saggir/ccc.git ~/Documents/ccc
+bash ~/Documents/ccc/install.sh
+```
+
+The script installs any missing packages (with sudo), then links `ccc-app`,
+`ccc-term` and the skills to this checkout. Updating is `git pull`, then reopen CCC.
+`gh` is optional: without it CCC can't show a worktree's PR and CI status.
+
+Open CCC from the app grid, or run `ccc-app`.
+
+## What it does
+
+- **Projects:** every running chat, grouped by repo, with the repo's git worktrees
+  nested under it (worktrees without a chat too). A pulsing dot marks a chat that is
+  waiting for you. Sort and filter from the menu at the top of the pane.
+- **Named chats:** every new chat asks for a name (empty = none). ✎ on a chat renames it.
+- **Worktrees:**
+  - The folder icon on a repo (or *New worktree in folder…*) creates
+    `.claude/worktrees/<name>` on branch `<name>` (the existing branch, else a new one
+    from `origin/master`). Before Claude starts, it links in what git ignores in the main
+    checkout (`.claude/`, `CLAUDE.md` files, config overrides, `.env`, `node_modules`),
+    so the chat starts with your settings and the services can run.
+  - Each worktree shows its branch and PR state (`open · CI ✓`, `draft`, `CI ✗`, `merged`).
+  - The trash icon deletes a worktree, the broom icon on a repo deletes all its merged
+    ones. Both close the worktree's chats first, skip a worktree with uncommitted files,
+    and can delete the branch too.
+- **Changes:** the chat's `git diff`, file by file.
+- **Teammates:** a chat's agent team, live in tmux panes.
+- **Plan:** Alt+P shows the chat's plan file.
+- **Notifications:** a desktop notification when a chat starts waiting for you while CCC
+  is in the background; clicking it opens the chat.
+- **`ccc-term`:** lets a chat read and type into its own terminal tabs (the
+  `ccc-terminal` skill tells Claude how).
+
+## Keyboard shortcuts
+
+| Keys | Action |
+| --- | --- |
+| Alt+↑ / Alt+↓ | previous / next chat |
+| Alt+N | new chat (same folder) |
+| Alt+O | resume a past chat |
+| Alt+X | close the chat |
+| Alt+R | rename the chat |
+| Alt+J | terminal under the chat (again: hide) |
+| Ctrl+Shift+T / W | new / close terminal tab |
+| Ctrl+PgUp / PgDn | previous / next tab |
+| Ctrl+Shift+F | find in the terminal |
+| Ctrl+= / − / 0 | bigger / smaller / normal text |
+| Alt+← / Alt+→ | show / hide the left / right pane |
+| Alt+D / Alt+T | show / hide Changes / Teammates |
+| Alt+P | the chat's plan |
+| Ctrl+Shift+C / V | copy / paste |
+| Shift+drag | select text in a terminal |
+
+## Files
+
+| Path | What |
+| --- | --- |
+| `ccc-app` | the app (one Python file) |
+| `ccc-term` | CLI a chat uses to read and drive its terminal tabs |
+| `skills/ccc-terminal` | Claude Code skill for `ccc-term` |
+| `skills/coordinator` | Claude Code skill: lead a team of agents (`/coordinator`) |
+| `icon/` | app icon |
+| `install.sh` | installer |
+
+Settings: `CCC_CLAUDE` (the command a chat runs, default
+`claude --dangerously-skip-permissions`) and `CCC_PREFIX` (tmux session prefix, default
+`ccc-app-`). Window state lives in `~/.config/ccc-app-state.json`.
