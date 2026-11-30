@@ -14,6 +14,13 @@ if ((${#need[@]})); then
   sudo apt-get install -y "${need[@]}"
 fi
 
+# Run on its own (downloaded from a release): clone the repo, then install from the clone.
+if [ ! -f "$repo/ccc-app" ]; then
+  dest="${CCC_DIR:-$HOME/Documents/ccc}"
+  [ -d "$dest/.git" ] || git clone git@github.com:Daniel-Saggir/ccc.git "$dest"
+  exec bash "$dest/install.sh"
+fi
+
 mkdir -p ~/.local/bin ~/.claude/skills ~/.local/share/icons/hicolor/scalable/apps ~/.local/share/applications
 for b in ccc-app ccc-term; do
   chmod +x "$repo/$b"
