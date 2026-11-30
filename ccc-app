@@ -1559,9 +1559,9 @@ class Window(Adw.ApplicationWindow):
         failed = []
         for root in roots:
             main, branch = main_checkout(root), self.branches.get(root)
+            # Claude Code locks the worktrees it makes; unlocking is safe, `remove` without --force keeps a dirty tree
+            subprocess.run(['git', '-C', main, 'worktree', 'unlock', root], capture_output=True)
             if os.path.isdir(root):  # else Claude removed it itself on exit
-                # Claude Code locks the worktrees it makes; unlocking is safe, `remove` without --force keeps a dirty tree
-                subprocess.run(['git', '-C', main, 'worktree', 'unlock', root], capture_output=True)
                 r = subprocess.run(['git', '-C', main, 'worktree', 'remove', root], capture_output=True, text=True)
                 if r.returncode:
                     failed.append((r.stderr.strip().splitlines() or ['git worktree remove failed'])[-1].removeprefix('fatal: '))
