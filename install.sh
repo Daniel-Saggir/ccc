@@ -43,6 +43,9 @@ Categories=Development;
 StartupWMClass=local.ccc.App
 EOF
 update-desktop-database ~/.local/share/applications 2>/dev/null || true
+# Start at login, so chats a reboot ended are resumed right away.
+mkdir -p ~/.config/autostart
+ln -sfn ~/.local/share/applications/local.ccc.App.desktop ~/.config/autostart/local.ccc.App.desktop
 gtk-update-icon-cache -q ~/.local/share/icons/hicolor 2>/dev/null || true
 
 # Agent teams in tmux panes: needed by /coordinator and CCC's teammates pane. Keeps every other setting.

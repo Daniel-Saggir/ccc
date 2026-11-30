@@ -796,8 +796,24 @@ class Page(Gtk.Paned):
             self.shell.set_visible(False)
             self.chat.grab_focus()
         else:
+            if not self.shell.get_visible() and self.get_height() > 0:
+                self.set_position(self.get_height() - self.win.state.get('term', 260))
             self.shell.set_visible(True)
             self.current().term.grab_focus()
+
+    def tab_list(self):
+        return [{'cwd': v.cwd, 'name': v.name.get_label() if v.renamed else ''} for v in self.order] if self.shell else []
+
+    def reopen(self, tabs):
+        """Terminal tabs saved by an earlier run (new shells in the same folders), hidden until Alt+J."""
+        self.build_shell()
+        self.set_end_child(self.shell)
+        for tab in tabs:
+            self.add_tab(cwd=tab['cwd'] if os.path.isdir(tab['cwd']) else self.cwd)
+            if tab['name']:
+                self.order[-1].renamed = True
+                self.order[-1].name.set_label(tab['name'])
+        self.shell.set_visible(False)
 
     def build_shell(self):
         """Terminal area. Tabs on top: one slim bar with the tabs and the buttons.
@@ -1020,6 +1036,7 @@ class Page(Gtk.Paned):
 class Window(Adw.ApplicationWindow):
     def __init__(self, app):
         self.state = read_json(STATE) or {}
+        self.written = None
         super().__init__(application=app, title='CCC', default_width=self.state.get('width', 1500),
                          default_height=self.state.get('height', 900))
         if self.state.get('maximized'):
@@ -1334,19 +1351,54 @@ class Window(Adw.ApplicationWindow):
         if self.diff.get_visible() and self.team.get_visible():
             self.state['split'] = self.right.get_position()
         self.state['last'] = self.current_slot() or self.state.get('last')
-        os.makedirs(os.path.dirname(STATE), exist_ok=True)
-        with open(STATE, 'w') as f:
-            json.dump(self.state, f)
+        self.write_state()
         return False
+
+    def write_state(self):
+        text = json.dumps(self.state)
+        if text != self.written:  # a reboot can cut us off mid-write: write a temp file, then swap it in
+            os.makedirs(os.path.dirname(STATE), exist_ok=True)
+            with open(STATE + '.tmp', 'w') as f:
+                f.write(text)
+            os.replace(STATE + '.tmp', STATE)
+            self.written = text
+
+    def remember(self):
+        """Note the chats in our tmux sessions (folder, terminal tabs) on every refresh, so after a reboot
+        (tmux gone) restore() resumes them. One not seen for 30 s was closed and is forgotten."""
+        now, chats = time.time(), self.state.setdefault('chats', {})
+        for _, ss in self.repos:
+            for s in ss:
+                if s['slot']:
+                    page = self.pages.get(s['slot'])
+                    tabs = page.tab_list() if page else chats.get(s['sessionId'], {}).get('tabs', [])
+                    chats[s['sessionId']] = {'cwd': s['cwd'], 'slot': s['slot'], 'seen': now, 'tabs': tabs}
+        for sid in [sid for sid, c in chats.items() if now - c['seen'] > 30]:
+            del chats[sid]  # ponytail: a chat that exits <30 s before a reboot comes back; fine
+        self.save() if self.get_mapped() else self.write_state()  # unmapped widgets report 0 sizes
 
     # ----- chats -----
 
     def restore(self):
+        """A page per tmux session of ours. A remembered chat whose tmux session is gone (a reboot) and that
+        isn't running elsewhere is resumed in a new one."""
+        slots = set(tmux('list-sessions', '-F', '#{session_name}').split())
+        live = {s['sessionId'] for _, ss in load() for s in ss}
+        chats = self.state.setdefault('chats', {})
+        for sid, c in chats.items():
+            if c['slot'] not in slots and sid not in live and os.path.isdir(c['cwd']):
+                slot = new_slot(c['cwd'], f'{CLAUDE} --resume {sid}')
+                if self.state.get('last') == c['slot']:
+                    self.state['last'] = slot
+                c.update(slot=slot, seen=time.time())
+        tabs = {c['slot']: c.get('tabs') for c in chats.values()}
         for line in tmux('list-sessions', '-F', '#{session_name}\t#{session_path}').splitlines():
             slot, _, path = line.partition('\t')
             if slot.startswith(PREFIX):
                 self.pages[slot] = Page(self, slot, path or HOME)
                 self.stack.add_child(self.pages[slot])
+                if tabs.get(slot):
+                    self.pages[slot].reopen(tabs[slot])
         last = self.pages.get(self.state.get('last')) or next(iter(self.pages.values()), None)
         if last:
             self.show_slot(last.slot, last.cwd)
@@ -1481,6 +1533,7 @@ class Window(Adw.ApplicationWindow):
         dialog.present(self)
 
     def do_close(self, s):
+        self.state.get('chats', {}).pop(s['sessionId'], None)
         if s.get('kind') == 'bg':
             subprocess.run(['claude', 'stop', s.get('jobId') or s['sessionId']], capture_output=True)
         elif is_live(s):
@@ -1647,6 +1700,7 @@ class Window(Adw.ApplicationWindow):
         self.misses = 1 if missed else 0
         if not missed:
             self.repos = repos
+            self.remember()
             self.notify_waiting()
             if slot == self.current_slot():
                 self.act = act

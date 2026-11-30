@@ -6,6 +6,8 @@ changes and teammates on the right.
 
 Every chat runs in its own tmux session (`ccc-app-*`), so closing the window leaves the
 chats running and the next launch shows them again.
+CCC starts at login. After a reboot (tmux gone), it resumes each chat with `claude --resume`
+in its folder, with its terminal tabs.
 
 ![CCC: Projects with a repo and its worktrees, a chat, and the chat's changes](images/main.png)
 
