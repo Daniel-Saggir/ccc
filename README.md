@@ -48,6 +48,18 @@ Open CCC from the app grid, or run `ccc-app`.
 - **`ccc-term`:** lets a chat read and type into its own terminal tabs (the
   `ccc-terminal` skill tells Claude how).
 
+### New worktree
+
+The folder icon on a repo asks for a name, then creates the worktree and opens a chat in it.
+
+![The new-worktree dialog](images/new-worktree.png)
+
+### Teammates
+
+A chat that leads an agent team shows its teammates live on the right, next to the files they changed.
+
+![A lead chat with two teammates working in the Teammates pane](images/teammates.png)
+
 ## Keyboard shortcuts
 
 | Keys | Action |
