@@ -12,7 +12,7 @@ chats running and the next launch shows them again.
 Ubuntu 24.04+, with [Claude Code](https://claude.com/claude-code) on `PATH`.
 
 ```bash
-git clone git@github.com:Daniel-Saggir/ccc.git ~/Documents/ccc
+git clone https://github.com/Daniel-Saggir/ccc.git ~/Documents/ccc
 bash ~/Documents/ccc/install.sh
 ```
 
