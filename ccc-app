@@ -235,6 +235,24 @@ def link_ignored(main, path):
         if not os.path.lexists(target):
             os.makedirs(os.path.dirname(target), exist_ok=True)
             os.symlink(source, target)
+    exclude_links(path)
+
+
+def exclude_links(path):
+    """Have git ignore the links link_ignored made: `node_modules/` in a .gitignore matches a folder, not a link to
+    one, so the link shows as untracked, and the worktree as dirty, which blocks deleting it."""
+    main = main_checkout(path) + '/'
+    out = subprocess.run(['git', '-C', path, 'status', '--porcelain', '-z'], capture_output=True, text=True).stdout
+    links = ['/' + entry[3:] for entry in out.split('\0') if entry.startswith('?? ')
+             and os.path.islink(os.path.join(path, entry[3:]))
+             and os.path.realpath(os.path.join(path, entry[3:])).startswith(main)]
+    if links:  # info/exclude is shared by all the repo's worktrees; in the main checkout these are ignored anyway
+        exclude = subprocess.run(['git', '-C', path, 'rev-parse', '--git-path', 'info/exclude'],
+                                 capture_output=True, text=True, cwd=path).stdout.strip()
+        exclude = os.path.join(path, exclude)
+        os.makedirs(os.path.dirname(exclude), exist_ok=True)
+        with open(exclude, 'a') as f:
+            f.write(''.join(f'{link}\n' for link in links))
 
 
 _prs, _asking = {}, set()
@@ -1542,7 +1560,10 @@ class Window(Adw.ApplicationWindow):
             if response != 'delete':
                 return
             # checked before closing the chats, so a skipped worktree keeps its chats running
-            dirty = [root for root in roots if os.path.isdir(root) and subprocess.run(
+            for root in roots:
+                if os.path.isdir(root):
+                    exclude_links(root)  # worktrees made before link_ignored excluded its links
+            dirty =[root for root in roots if os.path.isdir(root) and subprocess.run(
                 ['git', '-C', root, 'status', '--porcelain'], capture_output=True, text=True).stdout.strip()]
             if dirty:
                 self.toast(f"Uncommitted changes, skipped: {', '.join(os.path.basename(root) for root in dirty)}")
