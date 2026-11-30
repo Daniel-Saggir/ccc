@@ -205,26 +205,61 @@ def where(s):
     return 'in a terminal'
 
 
-_merged = {}
+def worktrees(main):
+    """The repo's linked worktrees (not the main checkout) as [(path, branch)]; a detached one has branch ''."""
+    out = subprocess.run(['git', '-C', main, 'worktree', 'list', '--porcelain'], capture_output=True, text=True).stdout
+    trees = []
+    for block in out.strip().split('\n\n')[1:]:
+        fields = dict(line.partition(' ')[::2] for line in block.splitlines())
+        if 'prunable' in fields:  # its folder is gone
+            continue
+        _mains[fields['worktree']] = main
+        trees.append((fields['worktree'], fields.get('branch', '').removeprefix('refs/heads/')))
+    return trees
 
 
-def finished_worktree(root):
-    """A git worktree (its .git is a file) whose branch has a merged PR. Asks gh at most every 5 minutes."""
-    at, done = _merged.get(root, (0, False))
-    if time.time() - at < 300:
-        return done
-    done = False
-    if os.path.isfile(os.path.join(root, '.git')):
-        branch = subprocess.run(['git', '-C', root, 'branch', '--show-current'], capture_output=True, text=True).stdout.strip()
-        if branch:
-            try:
-                r = subprocess.run(['gh', 'pr', 'view', branch, '--json', 'state', '-q', '.state'], cwd=root,
-                                   capture_output=True, text=True, timeout=20)
-                done = r.stdout.strip() == 'MERGED'
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-    _merged[root] = (time.time(), done)
-    return done
+_prs, _asking = {}, set()
+FAILED = {'FAILURE', 'ERROR', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE'}
+
+
+def pr_of(root, branch):
+    """The branch's PR as {state, draft, url, checks}, else None. gh is asked in the background, at most every
+    5 minutes per worktree, so a slow gh never holds up the refresh."""
+    at, pr = _prs.get(root, (0, None))
+    if branch and time.time() - at > 300 and root not in _asking:
+        _asking.add(root)
+        threading.Thread(target=ask_pr, args=(root, branch), daemon=True).start()
+    return pr
+
+
+def ask_pr(root, branch):
+    pr = None
+    try:
+        r = subprocess.run(['gh', 'pr', 'view', branch, '--json', 'state,isDraft,url,statusCheckRollup'], cwd=root,
+                           capture_output=True, text=True, timeout=20)
+        data = json.loads(r.stdout) if r.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        data = None
+    if data:
+        # a check run has status + conclusion, a commit status only a state
+        results = {(c.get('conclusion') or '') if c.get('status') == 'COMPLETED' else c.get('state') or 'PENDING'
+                   for c in data.get('statusCheckRollup') or []}
+        checks = ('failing' if results & FAILED else 'running' if results & {'PENDING', 'EXPECTED', ''} else
+                  'passing' if results else None)
+        pr = {'state': data['state'], 'draft': data['isDraft'], 'url': data['url'], 'checks': checks}
+    _prs[root] = (time.time(), pr)
+    _asking.discard(root)
+
+
+def pr_chip(pr):
+    """(text, style class) for a worktree's PR, else None."""
+    if not pr:
+        return None
+    if pr['state'] in ('MERGED', 'CLOSED'):
+        return pr['state'].lower(), 'success' if pr['state'] == 'MERGED' else 'dim-label'
+    ci = {'failing': ' · CI ✗', 'running': ' · CI …', 'passing': ' · CI ✓'}.get(pr['checks'], '')
+    style = 'error' if pr['checks'] == 'failing' else 'dim-label' if pr['draft'] else 'accent'
+    return ('draft' if pr['draft'] else 'open') + ci, style
 
 
 def plan_of(s):
@@ -956,6 +991,7 @@ class Window(Adw.ApplicationWindow):
         self.sig = self.diff_sig = self.team_sig = self.viewer_key = None
         self.viewer, self.open_files, self.busy, self.again = None, set(), False, False
         self.misses = 0
+        self.trees, self.branches, self.prs, self.waiting = {}, {}, {}, None
 
         header = Adw.HeaderBar()
         self.title = Adw.WindowTitle(title='CCC')
@@ -1330,7 +1366,9 @@ class Window(Adw.ApplicationWindow):
 
     def new_chat(self, cwd=None, args=''):
         cwd = cwd or self.current_cwd()
-        self.show_slot(new_slot(cwd, f'{CLAUDE} {args}'.strip()), cwd)
+        slot = new_slot(cwd, f'{CLAUDE} {args}'.strip())
+        self.show_slot(slot, cwd)
+        return slot
 
     def new_named_chat(self, cwd=None):
         cwd = cwd or self.current_cwd()
@@ -1442,18 +1480,69 @@ class Window(Adw.ApplicationWindow):
         self.pick_folder('New worktree of the repo in…', start)
 
     def new_worktree(self, root):
-        """`claude --worktree NAME` makes the worktree (.claude/worktrees/NAME) and starts the chat in it."""
-        def start(name):
-            # the name names both the worktree and the chat
-            named = f' {shlex.quote(name)} --name {shlex.quote(name)}' if name else ''
-            self.new_chat(cwd=root, args='--worktree' + named)
-        self.ask(f'New worktree of {os.path.basename(root)}', 'Open', 'Name (empty: Claude picks one)', start)
+        """`claude --worktree NAME` makes the worktree (.claude/worktrees/NAME) and starts the chat in it.
+        The repo's setup command (remembered per repo) then runs in a terminal tab inside the new worktree."""
+        setups = self.state.setdefault('setup', {})
+        name = Gtk.Entry(placeholder_text='Name (empty: Claude picks one)', activates_default=True)
+        setup = Gtk.Entry(text=setups.get(root, ''), placeholder_text='Setup command (optional)', activates_default=True)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.append(name)
+        box.append(setup)
+        box.append(label('The setup command runs in a terminal tab inside the new worktree. '
+                         '$CCC_MAIN is the main checkout.', 'dim-label', 'caption', wrap=True, xalign=0))
+        dialog = Adw.AlertDialog(heading=f'New worktree of {os.path.basename(root)}', extra_child=box)
+        dialog.add_response('cancel', 'Cancel')
+        dialog.add_response('open', 'Open')
+        dialog.set_response_appearance('open', Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response('open')
+        dialog.set_close_response('cancel')
 
-    def delete_worktree(self, root):
-        chats = next((ss for r, ss in self.repos if r == root), [])
-        dialog = Adw.AlertDialog(heading=f'Delete worktree {os.path.basename(root)}?',
-                                 body=f'Closes its {len(chats)} chat(s) and removes {root}. '
-                                      'Refused if it has uncommitted or untracked files. The branch is kept.')
+        def done(_, response):
+            if response != 'open':
+                return
+            text, command = name.get_text().strip(), setup.get_text().strip()
+            setups[root] = command
+            before = {path for path, _ in worktrees(root)}
+            # the name names both the worktree and the chat
+            named = f' {shlex.quote(text)} --name {shlex.quote(text)}' if text else ''
+            slot = self.new_chat(cwd=root, args='--worktree' + named)
+            if command:
+                self.setup_when_ready(slot, root, before, command)
+        dialog.connect('response', done)
+        dialog.present(self)
+
+    def setup_when_ready(self, slot, main, before, command):
+        """Waits (up to 2 minutes) for the chat's new worktree, then runs command in a new terminal tab there."""
+        deadline = time.time() + 120
+
+        def check():
+            page = self.pages.get(slot)
+            if not page or time.time() > deadline:
+                return False
+            new = [path for path, _ in worktrees(main) if path not in before]
+            if not new:
+                return True
+            if page.shell is None:
+                page.toggle_shell()
+            else:
+                page.add_tab(cwd=new[0])
+            page.shell.set_visible(True)
+            if page is self.stack.get_visible_child():
+                self.sync_term()
+            type_in(page.order[-1].term, f'cd {shlex.quote(new[0])} && export CCC_MAIN={shlex.quote(main)} && {command}\r', True)
+            return False
+        GLib.timeout_add_seconds(1, check)
+
+    def delete_worktrees(self, roots):
+        """Close the worktrees' chats, then remove them; one with uncommitted or untracked files is skipped."""
+        chats = {root: ss for root, ss in self.repos if root in roots}
+        count = sum(len(ss) for ss in chats.values())
+        names = ', '.join(os.path.basename(root) for root in roots)
+        drop = Gtk.CheckButton(label='Also delete the branch' + ('es' if len(roots) > 1 else ''))
+        dialog = Adw.AlertDialog(heading=f'Delete worktree {names}?' if len(roots) == 1 else f'Delete {len(roots)} merged worktrees?',
+                                 body=('' if len(roots) == 1 else names + '\n\n') +
+                                      f'Closes {count} chat(s). A worktree with uncommitted or untracked files is skipped.',
+                                 extra_child=drop)
         dialog.add_response('cancel', 'Cancel')
         dialog.add_response('delete', 'Delete')
         dialog.set_response_appearance('delete', Adw.ResponseAppearance.DESTRUCTIVE)
@@ -1462,26 +1551,36 @@ class Window(Adw.ApplicationWindow):
         def done(_, response):
             if response != 'delete':
                 return
-            # checked before closing the chats, so a refused delete leaves them running
-            if subprocess.run(['git', '-C', root, 'status', '--porcelain'], capture_output=True, text=True).stdout.strip():
-                self.toast(f'{os.path.basename(root)} has uncommitted changes: not deleted')
-                return
-            for s in chats:
-                self.do_close(s)
-            GLib.timeout_add(2000, self.remove_worktree, root)  # after do_close has killed the chats' tmux sessions
+            # checked before closing the chats, so a skipped worktree keeps its chats running
+            dirty = [root for root in roots if os.path.isdir(root) and subprocess.run(
+                ['git', '-C', root, 'status', '--porcelain'], capture_output=True, text=True).stdout.strip()]
+            if dirty:
+                self.toast(f"Uncommitted changes, skipped: {', '.join(os.path.basename(root) for root in dirty)}")
+            clean = [root for root in roots if root not in dirty]
+            for root in clean:
+                for s in chats.get(root, []):
+                    self.do_close(s)
+            if clean:  # after do_close has killed the chats' tmux sessions
+                GLib.timeout_add(2000, self.remove_worktrees, clean, drop.get_active())
         dialog.connect('response', done)
         dialog.present(self)
 
-    def remove_worktree(self, root):
-        if not os.path.isdir(root):  # Claude removed it itself on exit
-            self.toast(f'Deleted worktree {os.path.basename(root)}')
-            return False
-        main = main_checkout(root)
-        # Claude Code locks the worktrees it makes; unlocking is safe, `remove` without --force still keeps a dirty tree
-        subprocess.run(['git', '-C', main, 'worktree', 'unlock', root], capture_output=True)
-        r = subprocess.run(['git', '-C', main, 'worktree', 'remove', root], capture_output=True, text=True)
-        self.toast(f'Deleted worktree {os.path.basename(root)}' if r.returncode == 0 else
-                   (r.stderr.strip().splitlines() or ['git worktree remove failed'])[-1].removeprefix('fatal: '))
+    def remove_worktrees(self, roots, drop_branches):
+        failed = []
+        for root in roots:
+            main, branch = main_checkout(root), self.branches.get(root)
+            if os.path.isdir(root):  # else Claude removed it itself on exit
+                # Claude Code locks the worktrees it makes; unlocking is safe, `remove` without --force keeps a dirty tree
+                subprocess.run(['git', '-C', main, 'worktree', 'unlock', root], capture_output=True)
+                r = subprocess.run(['git', '-C', main, 'worktree', 'remove', root], capture_output=True, text=True)
+                if r.returncode:
+                    failed.append((r.stderr.strip().splitlines() or ['git worktree remove failed'])[-1].removeprefix('fatal: '))
+                    continue
+            subprocess.run(['git', '-C', main, 'worktree', 'prune'], capture_output=True)
+            if drop_branches and branch:  # -D: a squash-merged branch is not an ancestor of master
+                subprocess.run(['git', '-C', main, 'branch', '-D', branch], capture_output=True)
+        deleted = len(roots) - len(failed)
+        self.toast('; '.join(([f'Deleted {deleted} worktree(s)'] if deleted else []) + failed))
         self.sig = None
         self.tick()
         return False
@@ -1521,18 +1620,23 @@ class Window(Adw.ApplicationWindow):
             view = ('swarm', act['pid'])
         elif act and act['slot'] and gather_mates(act):
             view = ('slot', act['slot'])
-        finished = {root for root, _ in repos if finished_worktree(root)}
-        GLib.idle_add(self.apply, slot, repos, act, files, view, finished)
+        mains = {main_checkout(root) for root, _ in repos}
+        trees = {main: worktrees(main) for main in mains if os.path.isdir(os.path.join(main, '.git'))}
+        branches = {path: branch for listed in trees.values() for path, branch in listed}
+        prs = {path: pr_of(path, branch) for path, branch in branches.items()}
+        GLib.idle_add(self.apply, slot, repos, act, files, view, trees, branches, prs)
 
-    def apply(self, slot, repos, act, files, view, finished):
+    def apply(self, slot, repos, act, files, view, trees, branches, prs):
         self.busy = False
-        self.finished = finished
+        self.trees, self.branches, self.prs = trees, branches, prs
+        self.finished = {path for path, pr in prs.items() if pr and pr['state'] == 'MERGED'}
         # a session file caught mid-write reads as missing: skip one such refresh instead of dropping the chat
         missed = (slot == self.current_slot() and not act and self.act is not None
                   and self.act['slot'] == slot and self.misses == 0)
         self.misses = 1 if missed else 0
         if not missed:
             self.repos = repos
+            self.notify_waiting()
             if slot == self.current_slot():
                 self.act = act
                 self.draw_title()
@@ -1544,6 +1648,23 @@ class Window(Adw.ApplicationWindow):
             self.again = False
             self.tick()
         return False
+
+    def notify_waiting(self):
+        """A desktop notification when a chat starts waiting while CCC is in the background; clicking it opens
+        the chat. It goes away once the chat stops waiting. Chats already waiting at launch don't notify."""
+        waiting = {s['sessionId']: s for _, ss in self.repos for s in ss if s.get('status') == 'waiting'}
+        app = self.get_application()
+        if self.waiting is not None:
+            for sid in waiting.keys() - self.waiting:
+                if not self.is_active():
+                    s = waiting[sid]
+                    note = Gio.Notification.new(f'{name_of(s)} is waiting for you')
+                    note.set_body(s.get('waitingFor') or os.path.basename(repo_root(s['cwd'])))
+                    note.set_default_action_and_target_value('app.show-chat', GLib.Variant('s', sid))
+                    app.send_notification(sid, note)
+            for sid in self.waiting - waiting.keys():
+                app.withdraw_notification(sid)
+        self.waiting = set(waiting)
 
     def draw_title(self):
         child = self.stack.get_visible_child()
@@ -1577,8 +1698,10 @@ class Window(Adw.ApplicationWindow):
         groups = arrange(self.repos, self.finished, self.state.get('sort', 'waiting'), self.state.get('show', 'all'),
                          self.state.get('finished-last', True), self.filter.get_text())
         folded = set(self.state.get('collapsed', []))
-        sig = (slot, folded, [(root, root in self.finished, [(s['sessionId'], name_of(s), where(s)) for s in ss])
-                              for root, ss in groups])
+        text = self.filter.get_text().lower()
+        listed = self.state.get('show', 'all') == 'all'  # worktrees without chats only under "All chats"
+        sig = (slot, folded, text, listed, self.trees, self.branches, [pr_chip(pr) for pr in self.prs.values()],
+               [(root, root in self.finished, [(s['sessionId'], name_of(s), where(s)) for s in ss]) for root, ss in groups])
         if sig == self.sig:
             return
         self.sig = sig
@@ -1591,7 +1714,10 @@ class Window(Adw.ApplicationWindow):
         rows = []
         for repo, trees in repos.items():
             own = next((ss for root, ss in trees if root == repo), [])
-            trees = [(repo, own)] + [(root, ss) for root, ss in trees if root != repo]
+            # worktrees with chats in the chosen order, then the ones without chats by name
+            chatless = sorted(path for path, _ in self.trees.get(repo, [])
+                              if listed and path not in dict(trees) and (not text or text in path.lower()))
+            trees = [(repo, own)] + [(root, ss) for root, ss in trees if root != repo] + [(path, []) for path in chatless]
             rows.append((repo, own, False, [s for _, ss in trees for s in ss]))
             if repo not in folded:
                 rows += [(root, ss, True, ss) for root, ss in trees[1:]]
@@ -1599,29 +1725,41 @@ class Window(Adw.ApplicationWindow):
             indent = 18 if worktree else 0
             head = Gtk.Box(spacing=6, margin_top=4 if worktree else 10, margin_start=indent)
             head.append(Gtk.Image(icon_name='pan-end-symbolic' if root in folded else 'pan-down-symbolic'))
-            head.append(label(os.path.basename(root) or root, 'heading', hexpand=True, ellipsize=Pango.EllipsizeMode.END,
-                              tooltip_text=root))
+            head.append(label(os.path.basename(root) or root, 'heading', *([] if under else ['dim-label']), hexpand=True,
+                              ellipsize=Pango.EllipsizeMode.END, tooltip_text=root))
+            branch = self.branches.get(root)
+            if branch and branch != os.path.basename(root):
+                head.append(label(branch, 'dim-label', 'caption', ellipsize=Pango.EllipsizeMode.END, max_width_chars=14,
+                                  tooltip_text=f'Branch {branch}'))
             if root in folded:
                 if any(s.get('status') == 'waiting' for s in under):
                     head.append(label('●', 'warning', 'ccc-pulse', tooltip_text='A chat here is waiting for you'))
                 head.append(label(str(len(under)), 'dim-label', 'caption'))
             if root in self.finished:
                 head.add_css_class('dim-label')
-                head.append(label('merged', 'caption', 'success'))
+            chip = pr_chip(self.prs.get(root))
+            if chip:
+                head.append(label(chip[0], 'caption', chip[1], tooltip_text=self.prs[root]['url']))
             add = Gtk.Button(icon_name='list-add-symbolic', tooltip_text=f'New chat in {os.path.basename(root)}',
                              css_classes=['flat', 'circular'])
             add.connect('clicked', lambda *_, root=root: self.new_named_chat(cwd=root))
             head.append(add)
+            merged = [path for path, _ in self.trees.get(root, []) if path in self.finished]
             if worktree:
                 tree = Gtk.Button(icon_name='user-trash-symbolic', tooltip_text=f'Delete worktree {os.path.basename(root)}',
                                   css_classes=['flat', 'circular'])
-                tree.connect('clicked', lambda *_, root=root: self.delete_worktree(root))
+                tree.connect('clicked', lambda *_, root=root: self.delete_worktrees([root]))
                 head.append(tree)
             elif os.path.isdir(os.path.join(root, '.git')):
                 tree = Gtk.Button(icon_name='folder-new-symbolic', tooltip_text=f'New chat in a new worktree of {os.path.basename(root)}',
                                   css_classes=['flat', 'circular'])
                 tree.connect('clicked', lambda *_, root=root: self.new_worktree(root))
                 head.append(tree)
+            if merged:
+                clean = Gtk.Button(icon_name='edit-clear-all-symbolic', tooltip_text=f'Clean up {len(merged)} merged worktree(s)',
+                                   css_classes=['flat', 'circular'])
+                clean.connect('clicked', lambda *_, merged=merged: self.delete_worktrees(merged))
+                head.append(clean)
             row = Gtk.ListBoxRow(child=head, selectable=False, tooltip_text='Click to fold / unfold')
             row.root = root
             self.projects.append(row)
@@ -1743,6 +1881,9 @@ class App(Adw.Application):
 
     def do_startup(self):
         Adw.Application.do_startup(self)
+        show = Gio.SimpleAction.new('show-chat', GLib.VariantType('s'))
+        show.connect('activate', self.show_chat)
+        self.add_action(show)
         Gtk.Window.set_default_icon_name('local.ccc.App')
         css = Gtk.CssProvider()
         css.load_from_string('''
@@ -1776,6 +1917,14 @@ class App(Adw.Application):
 
     def do_activate(self):
         (self.get_active_window() or Window(self)).present()
+
+    def show_chat(self, _, sid):
+        """A clicked "waiting for you" notification: bring the window up on that chat."""
+        win = self.get_active_window() or Window(self)
+        win.present()
+        s = next((s for _, ss in win.repos for s in ss if s['sessionId'] == sid.unpack()), None)
+        if s:
+            win.open_session(s)
 
 
 if __name__ == '__main__':
