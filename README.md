@@ -7,6 +7,8 @@ changes and teammates on the right.
 Every chat runs in its own tmux session (`ccc-app-*`), so closing the window leaves the
 chats running and the next launch shows them again.
 
+![CCC: Projects with a repo and its worktrees, a chat, and the chat's changes](images/main.png)
+
 ## Install
 
 Ubuntu 24.04+, with [Claude Code](https://claude.com/claude-code) on `PATH`.
