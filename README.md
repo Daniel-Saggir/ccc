@@ -32,7 +32,7 @@ Open CCC from the app grid, or run `ccc-app`.
   nested under it (worktrees without a chat too). A pulsing dot marks a chat that is
   waiting for you. Sort and filter from the menu at the top of the pane.
 - **Named chats:** every new chat asks for a name (empty = none). ✎ on a chat renames it.
-- **Stages:** the flag on a chat marks its ticket Local (blue), QA (orange), Code Review
+- **Stages:** the flag on a chat marks its ticket Local (blue), QA on stage 0–11 (orange), Code Review
   (purple) or Prod (green), shown as a pill on the chat.
 - **Worktrees:**
   - The folder icon on a repo (or *New worktree in folder…*) creates

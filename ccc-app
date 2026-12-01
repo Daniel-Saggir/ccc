@@ -1854,11 +1854,18 @@ class Window(Adw.ApplicationWindow):
                 stage = self.state.get('stages', {}).get(s['sessionId'])
                 menu = Gio.Menu()
                 for key, name in [*STAGES.items(), ('', 'None')]:
-                    menu.append(name, f"win.stage::{s['sessionId']}:{key}")
+                    if key == 'qa':  # QA runs on one of the stage envs: stored as qa0 … qa11
+                        envs = Gio.Menu()
+                        for n in range(12):
+                            envs.append(f'Stage {n}', f"win.stage::{s['sessionId']}:qa{n}")
+                        menu.append_submenu(name, envs)
+                    else:
+                        menu.append(name, f"win.stage::{s['sessionId']}:{key}")
                 pick = Gtk.MenuButton(menu_model=menu, valign=Gtk.Align.CENTER, tooltip_text='Stage')
-                if stage in STAGES:
-                    pick.set_label(STAGES[stage])
-                    pick.set_css_classes(['ccc-stage', f'ccc-stage-{stage}'])
+                base = (stage or '').rstrip('0123456789')
+                if base in STAGES:
+                    pick.set_label(STAGES[base] + (f' · {stage[len(base):]}' if stage != base else ''))
+                    pick.set_css_classes(['ccc-stage', f'ccc-stage-{base}'])
                 else:
                     pick.set_icon_name('emoji-flags-symbolic')
                     pick.set_css_classes(['flat', 'circular'])
