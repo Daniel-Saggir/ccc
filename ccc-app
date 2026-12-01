@@ -30,6 +30,7 @@ STATE = f'{HOME}/.config/{PREFIX}state.json'
 CONTROL = f"{os.environ.get('XDG_RUNTIME_DIR', '/tmp')}/{PREFIX}control.sock"  # for ccc-term
 VIEW = 'ccc-view-'  # grouped tmux sessions the Teammates pane looks through
 SHELL = os.environ.get('SHELL', '/bin/bash')
+STAGES = {'local': 'Local', 'qa': 'QA', 'review': 'Code Review', 'prod': 'Prod'}  # colors: .ccc-stage-* in the CSS
 HELP = '''Alt+↑ / Alt+↓   previous / next chat
 Alt+N   new chat (same folder)
 Alt+O   resume a past chat
@@ -1063,6 +1064,9 @@ class Window(Adw.ApplicationWindow):
             a = Gio.SimpleAction.new(action, None)
             a.connect('activate', lambda *_, fn=fn: fn())
             self.add_action(a)
+        a = Gio.SimpleAction.new('stage', GLib.VariantType('s'))
+        a.connect('activate', lambda _, v: self.set_stage(*v.unpack().split(':')))
+        self.add_action(a)
         header.pack_end(Gtk.MenuButton(icon_name='open-menu-symbolic', menu_model=menu, tooltip_text='Menu'))
         self.btn_right = icon_button('sidebar-show-right-symbolic', 'Right pane  (Alt+→)', self.layout, toggle=True)
         header.pack_end(self.btn_right)
@@ -1748,6 +1752,15 @@ class Window(Adw.ApplicationWindow):
         self.state[action.get_name()] = value.unpack()
         self.redraw_projects()
 
+    def set_stage(self, sid, key):
+        stages = self.state.setdefault('stages', {})  # ponytail: never pruned, a few bytes per chat
+        if key:
+            stages[sid] = key
+        else:
+            stages.pop(sid, None)
+        self.write_state()
+        self.redraw_projects()
+
     def fold_project(self, root):
         folded = set(self.state.get('collapsed', []))
         folded ^= {root}
@@ -1766,7 +1779,7 @@ class Window(Adw.ApplicationWindow):
         text = self.filter.get_text().lower()
         listed = self.state.get('show', 'all') == 'all'  # worktrees without chats only under "All chats"
         sig = (slot, folded, text, listed, self.trees, self.branches, [pr_chip(pr) for pr in self.prs.values()],
-               [(root, root in self.finished, [(s['sessionId'], name_of(s), where(s)) for s in ss]) for root, ss in groups])
+               [(root, root in self.finished, [(s['sessionId'], name_of(s), where(s), self.state.get('stages', {}).get(s['sessionId'])) for s in ss]) for root, ss in groups])
         if sig == self.sig:
             return
         self.sig = sig
@@ -1838,6 +1851,18 @@ class Window(Adw.ApplicationWindow):
                 text.append(label(name_of(s), 'heading' if status == 'waiting' else 'body', ellipsize=Pango.EllipsizeMode.END))
                 text.append(label(where(s), 'dim-label', 'caption', ellipsize=Pango.EllipsizeMode.END))
                 box.append(text)
+                stage = self.state.get('stages', {}).get(s['sessionId'])
+                menu = Gio.Menu()
+                for key, name in [*STAGES.items(), ('', 'None')]:
+                    menu.append(name, f"win.stage::{s['sessionId']}:{key}")
+                pick = Gtk.MenuButton(menu_model=menu, valign=Gtk.Align.CENTER, tooltip_text='Stage')
+                if stage in STAGES:
+                    pick.set_label(STAGES[stage])
+                    pick.set_css_classes(['ccc-stage', f'ccc-stage-{stage}'])
+                else:
+                    pick.set_icon_name('emoji-flags-symbolic')
+                    pick.set_css_classes(['flat', 'circular'])
+                box.append(pick)
                 edit = Gtk.Button(icon_name='document-edit-symbolic', tooltip_text='Rename chat',
                                   css_classes=['flat', 'circular'], valign=Gtk.Align.CENTER)
                 edit.connect('clicked', lambda *_, s=s: self.rename(s))
@@ -1978,6 +2003,12 @@ class App(Adw.Application):
             .ccc-tab:hover { background: alpha(currentColor, 0.07); }
             .ccc-tab.active { background: alpha(currentColor, 0.15); }
             .ccc-tab button { min-height: 20px; min-width: 20px; padding: 0; }
+            menubutton.ccc-stage > button { min-height: 20px; padding: 0 8px; border-radius: 99px;
+                                            font-size: 0.8em; font-weight: bold; }
+            .ccc-stage-local > button { color: #3584e4; background: alpha(#3584e4, 0.18); }
+            .ccc-stage-qa > button { color: #e66100; background: alpha(#e66100, 0.18); }
+            .ccc-stage-review > button { color: #9141ac; background: alpha(#9141ac, 0.2); }
+            .ccc-stage-prod > button { color: #26a269; background: alpha(#26a269, 0.18); }
             .ccc-find { margin-top: 6px; padding: 4px; border-radius: 10px; background: @popover_bg_color;
                         box-shadow: 0 2px 8px alpha(black, 0.4); }
         ''')
