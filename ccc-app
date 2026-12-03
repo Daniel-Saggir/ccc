@@ -343,7 +343,8 @@ def arrange(repos, finished, sort, show, finished_last, text):
 # ---------- tmux sessions that hold the chats ----------
 
 def slot_options(name, att=None):
-    opts = [('status', 'off'), ('prefix', 'None'), ('prefix2', 'None'), ('mouse', 'on')] + ([('@ccc_att', att)] if att else [])
+    """Ctrl+B is tmux's prefix in a chat, as anywhere in tmux: Ctrl+B % splits it; Ctrl+B twice gives Claude Ctrl+B."""
+    opts = [('status', 'off'), ('prefix', 'C-b'), ('prefix2', 'None'), ('mouse', 'on')] + ([('@ccc_att', att)] if att else [])
     args = []
     for k, v in opts:
         args += [';', 'set-option', '-t', name, k, v]
@@ -1409,6 +1410,7 @@ class Window(Adw.ApplicationWindow):
         for line in tmux('list-sessions', '-F', '#{session_name}\t#{session_path}').splitlines():
             slot, _, path = line.partition('\t')
             if slot.startswith(PREFIX):
+                tmux(*slot_options(slot)[1:])  # chats started by an older CCC had the prefix off
                 self.pages[slot] = Page(self, slot, path or HOME)
                 self.stack.add_child(self.pages[slot])
                 if tabs.get(slot):
