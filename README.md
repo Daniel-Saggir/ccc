@@ -74,6 +74,7 @@ A chat that leads an agent team shows its teammates live on the right, next to t
 | Alt+X | close the chat |
 | Alt+R | rename the chat |
 | Alt+J | terminal under the chat (again: hide) |
+| Ctrl+B then % / " | split the chat side by side / top and bottom (tmux keys; Ctrl+B twice sends Ctrl+B to Claude) |
 | Ctrl+Shift+T / W | new / close terminal tab |
 | Ctrl+PgUp / PgDn | previous / next tab |
 | Ctrl+Shift+F | find in the terminal |
