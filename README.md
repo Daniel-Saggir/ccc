@@ -30,9 +30,9 @@ Open CCC from the app grid, or run `ccc-app`.
 
 - **Projects:** every running chat, grouped by repo, with the repo's git worktrees
   nested under it (worktrees without a chat too). Sort and filter from the menu at the top of the pane.
-- **Status:** an amber dot marks a chat that needs you, a blue spinner one that is working, a solid blue dot
-  one that finished and that you haven't opened since, and a gray ring an idle one (dashed: a background
-  chat; with a center dot: a chat running outside CCC).
+- **Status:** an amber dot marks a chat that needs you, a thick blue ring one that is working, a solid blue
+  dot one that finished and that you haven't opened since, and a thin gray ring an idle one (dashed: a
+  background chat; with a center dot: a chat running outside CCC).
 - **Named chats:** every new chat asks for a name (empty = none). ✎ on a chat renames it.
 - **Stages:** the flag on a chat marks its ticket Local (blue), QA on stage 0–11 (orange), Code Review
   (purple) or Prod (green), shown as a colored dot and a label on the chat.

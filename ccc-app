@@ -52,8 +52,8 @@ Alt+P   the chat's plan (Ctrl+Shift+V: preview / code)
 Ctrl+Shift+C / V   copy / paste
 Shift+drag   select text in a terminal
 
-In Projects: amber = needs you, spinner = working, blue = finished and not opened since, ring = idle
-(dashed: a background chat, with a center dot: runs outside CCC).
+In Projects: amber = needs you, thick blue ring = working, solid blue = finished and not opened since,
+thin gray ring = idle (dashed: a background chat, with a center dot: runs outside CCC).
 Closing the window keeps every chat running.'''
 
 
@@ -209,7 +209,7 @@ def where(s, unread=False):
 
 
 def lamp_of(s, unread=False):
-    """What the lamp on a chat's row shows: a spinner for 'busy', else a .ccc-lamp style."""
+    """The .ccc-lamp style of the lamp on a chat's row."""
     if s.get('status') in ACTIVE:
         return s['status']
     return 'unread' if unread else 'bg' if s.get('kind') == 'bg' else 'idle' if s['slot'] else 'away'
@@ -1902,7 +1902,7 @@ class Window(Adw.ApplicationWindow):
             rows.append((repo, own, False, [s for _, ss in trees for s in ss]))
             if repo not in folded:
                 rows += [(root, ss, True, ss) for root, ss in trees[1:]]
-        # a row lives as long as its repo, worktree or chat is listed, so its open menu, focus and spinner survive
+        # a row lives as long as its repo, worktree or chat is listed, so its open menu and focus survive
         old, self.rows = self.rows, {}
 
         def place(key, make):
@@ -1982,10 +1982,7 @@ class Window(Adw.ApplicationWindow):
         box = Gtk.Box(spacing=10, css_classes=['ccc-branch'])
         row = Gtk.ListBoxRow(child=box)
         row.stage = None
-        lamp = Gtk.Box(width_request=16, valign=Gtk.Align.CENTER, hexpand=False)  # set, or it takes over its child's
-        row.lamp, row.spinner = Gtk.Box(halign=Gtk.Align.CENTER, hexpand=True), Gtk.Spinner()
-        lamp.append(row.lamp)
-        lamp.append(row.spinner)
+        row.lamp = Gtk.Box(valign=Gtk.Align.CENTER)
         text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True)
         row.name = label('', ellipsize=Pango.EllipsizeMode.END)
         row.where = label('', 'caption', 'ccc-sub', ellipsize=Pango.EllipsizeMode.END)
@@ -2007,7 +2004,7 @@ class Window(Adw.ApplicationWindow):
         close = Gtk.Button(icon_name='window-close-symbolic', tooltip_text='Close chat',
                            css_classes=['flat', 'circular'], valign=Gtk.Align.CENTER)
         close.connect('clicked', lambda *_: self.close_chat(row.session))
-        for w in (lamp, text, row.pick, edit, close):
+        for w in (row.lamp, text, row.pick, edit, close):
             box.append(w)
         return row
 
@@ -2016,10 +2013,7 @@ class Window(Adw.ApplicationWindow):
         row.session = s
         lamp = lamp_of(s, self.unread(s))
         row.get_child().set_margin_start(36 if worktree else 18)
-        row.lamp.set_visible(lamp != 'busy')
         row.lamp.set_css_classes(['ccc-lamp', lamp])
-        row.spinner.set_visible(lamp == 'busy')
-        row.spinner.set_spinning(lamp == 'busy')
         row.name.set_label(name_of(s))
         row.name.set_css_classes(['heading' if lamp in ('waiting', 'unread') else 'body'])
         row.where.set_label(where(s, self.unread(s)))
@@ -2165,9 +2159,10 @@ class App(Adw.Application):
             .ccc-lamp { min-width: 12px; min-height: 12px; border-radius: 99px; }
             .ccc-lamp.waiting { background: mix(#f5c211, @window_fg_color, 0.3); }
             .ccc-lamp.unread { background: mix(#3584e4, @window_fg_color, 0.2); }
-            row spinner { color: mix(#3584e4, @window_fg_color, 0.2); }
+            .ccc-lamp.busy { min-width: 6px; min-height: 6px; border: 3px solid mix(#3584e4, @window_fg_color, 0.2); }
             .ccc-lamp.idle, .ccc-lamp.bg, .ccc-lamp.away { min-width: 8px; min-height: 8px;
                                                            border: 2px solid alpha(currentColor, 0.6); }
+            .ccc-lamp.idle { min-width: 6px; min-height: 6px; margin: 1px; }  /* smaller than a working one */
             .ccc-lamp.bg { border-style: dashed; }
             .ccc-lamp.away { min-width: 4px; min-height: 4px; padding: 2px;
                              background: alpha(currentColor, 0.6); background-clip: content-box; }
