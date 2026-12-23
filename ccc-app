@@ -32,7 +32,7 @@ STATE = f'{HOME}/.config/{PREFIX}state.json'
 CONTROL = f"{os.environ.get('XDG_RUNTIME_DIR', '/tmp')}/{PREFIX}control.sock"  # for ccc-term
 VIEW = 'ccc-view-'  # grouped tmux sessions the Teammates pane looks through
 SHELL = os.environ.get('SHELL', '/bin/bash')
-STAGES = {'local': 'Local', 'qa': 'QA', 'review': 'Code Review', 'prod': 'Prod'}  # colors: .ccc-stage-* in the CSS
+STAGES = {'local': 'Local', 'qa': 'QA', 'review': 'Review', 'prod': 'Prod'}  # colors: .ccc-stage-* in the CSS
 HELP = '''Alt+↑ / Alt+↓   previous / next chat shown in Projects
 Alt+N   new chat (same folder)
 Alt+O   resume a past chat
@@ -53,7 +53,8 @@ Ctrl+Shift+C / V   copy / paste
 Shift+drag   select text in a terminal
 
 In Projects: amber = needs you, thick blue ring = working, solid blue = finished and not opened since,
-thin gray ring = idle (dashed: a background chat, with a center dot: runs outside CCC).
+thin gray ring = idle (dashed: a background chat, with a center dot: runs outside CCC). ±3 = 3 changed files.
+⋮ or right-click on a row: rename, new chat, pull request, stage, close, delete worktree.
 Closing the window keeps every chat running.'''
 
 
@@ -158,8 +159,9 @@ def load():
 
 
 def git_diff(cwd):
-    diff = subprocess.run(['git', '-C', cwd, 'diff', 'HEAD'], capture_output=True, text=True).stdout
-    status = subprocess.run(['git', '-C', cwd, 'status', '--porcelain', '-uall'], capture_output=True, text=True).stdout
+    diff = subprocess.run(['git', '--no-optional-locks', '-C', cwd, 'diff', 'HEAD'], capture_output=True, text=True).stdout
+    status = subprocess.run(['git', '--no-optional-locks', '-C', cwd, 'status', '--porcelain', '-uall'],
+                            capture_output=True, text=True).stdout
     files = []
     for chunk in diff.split('\ndiff --git '):
         chunk = chunk.removeprefix('diff --git ')
@@ -198,14 +200,19 @@ def name_of(s):
     return s.get('name') or s['sessionId'][:8]
 
 
-def where(s, unread=False):
-    """A chat's status in words, and where it runs when that isn't a tmux session of ours."""
+def where(s, unread=False, at=''):
+    """A chat's status in words, and where it runs when that isn't a tmux session of ours. With at (its repo or
+    branch, on a narrow row) the reason it waits takes the place of "Needs you"."""
     status = s.get('status')
+    reason = s.get('waitingFor') if status == 'waiting' else ''
+    word = 'Finished' if unread else {'waiting': 'Needs you', 'busy': 'Working', 'idle': 'Idle'}.get(status, status or 'Open')
+    if at and reason:
+        word, reason = reason[0].upper() + reason[1:], ''
     return ' · '.join(filter(None, (
-        'Finished' if unread else {'waiting': 'Needs you', 'busy': 'Working', 'idle': 'Idle'}.get(status, status or 'Open'),
+        word, at,
         'background' if s.get('kind') == 'bg' else '' if s['slot'] else
         'in tmux, click to move here' if s['pane'] else 'in a terminal',
-        s.get('waitingFor') if status == 'waiting' else '')))
+        reason)))
 
 
 def lamp_of(s, unread=False):
@@ -227,12 +234,18 @@ def chat_in(repos, slot, pid=None):
     return next((s for s in chats if s['pid'] == pid), chats[0] if chats else None)
 
 
+_heads = {}  # main checkout -> its branch
+
+
 def worktrees(main):
     """The repo's linked worktrees (not the main checkout) as [(path, branch)]; a detached one has branch ''."""
     out = subprocess.run(['git', '-C', main, 'worktree', 'list', '--porcelain'], capture_output=True, text=True).stdout
     trees = []
-    for block in out.strip().split('\n\n')[1:]:
+    for i, block in enumerate(out.strip().split('\n\n')):
         fields = dict(line.partition(' ')[::2] for line in block.splitlines())
+        if i == 0:
+            _heads[main] = fields.get('branch', '').removeprefix('refs/heads/')
+            continue
         if 'prunable' in fields:  # its folder is gone
             continue
         _mains[fields['worktree']] = main
@@ -321,6 +334,23 @@ def pr_chip(pr):
     return ('draft' if pr['draft'] else 'open') + ci, style
 
 
+def ci_chip(pr):
+    """The short form of pr_chip for a chat's row: how its PR ended or its checks did; None while neither."""
+    if pr and pr['state'] in ('MERGED', 'CLOSED'):
+        return pr_chip(pr)
+    return {'failing': ('CI ✗', 'error'), 'passing': ('CI ✓', 'success')}.get(pr and pr['checks'])
+
+
+_counts = {}  # root -> (when counted, its chats' last status change then, files changed or None)
+
+
+def count_changes(root):
+    """The number of changed files, untracked ones too. No optional locks: a git command Claude runs meanwhile
+    must not find the index locked."""
+    r = subprocess.run(['git', '--no-optional-locks', '-C', root, 'status', '--porcelain', '-uall'], capture_output=True, text=True)
+    return None if r.returncode else len(r.stdout.splitlines())
+
+
 def plan_of(s):
     """The chat's plan: its plan-mode file (named after the session slug its transcript records),
     else the last Markdown file with "plan" in its name that the chat wrote (like a team lead's PLAN.md)."""
@@ -337,27 +367,95 @@ def plan_of(s):
     return None
 
 
-SORTS = (('waiting', 'Waiting for me first'), ('name', 'Name'), ('recent', 'Recent activity'), ('newest', 'Newest first'))
-SHOWS = (('all', 'All chats'), ('waiting', 'Waiting for me'), ('busy', 'Working'), ('idle', 'Idle'))
+SORTS = (('waiting', 'Status (working first)'), ('name', 'Name'), ('recent', 'Recent activity'), ('newest', 'Newest first'))
+SHOWS = (('all', 'All'), ('waiting', 'Needs you'), ('busy', 'Working'), ('idle', 'Idle'))
 ACTIVE = ('waiting', 'busy')
 RANK = {'waiting': 0, 'busy': 1, 'idle': 2}
 
 
-def arrange(repos, finished, sort, show, finished_last, text):
-    """Filter and order the Projects list: [(root, [session])], groups ordered by their first chat."""
-    text = text.lower()
+def group_of(s):
+    """Which of the filter chips a chat counts under: everything that neither waits nor works is idle."""
+    return s['status'] if s.get('status') in ACTIVE else 'idle'
 
-    def keep(root, s):
-        return ((show == 'all' or (s.get('status') or 'idle') == show) and
-                (not text or text in f"{name_of(s)} {os.path.basename(root)} {s['cwd']}".lower()))
 
+def matches(root, s, text):
+    return text.lower() in f"{name_of(s)} {os.path.basename(main_checkout(root))} {os.path.basename(root)} {s['cwd']}".lower()
+
+
+def chip_counts(repos, text=''):
+    """The number on each filter chip: the chats a search leaves, by group."""
+    groups = [group_of(s) for root, ss in repos for s in ss if matches(root, s, text)]
+    return {'all': len(groups), **{group: groups.count(group) for group in RANK}}
+
+
+def layout(repos, trees, finished, folded, sort='waiting', show='all', finished_last=True, text=''):
+    """The rows of the Projects list, top to bottom:
+    ('needs', 'needs', chats)  the head of the waiting chats of all repos, which are listed only there
+    ('repo', main, chats)      a repo's head, over its chats, worktrees and merged worktrees
+    ('tree', root, chats)      the head of a worktree with two or more chats
+    ('chat', s, root, under)   under = the kind of head it is listed under
+    ('bare', root)             a worktree without a chat
+    ('merged', main, roots)    the merged worktrees without a chat, which start folded
+    folded = the heads to fold, by the second field; 'merged:' + main unfolds that one."""
     def key(s):
-        return {'waiting': (RANK.get(s.get('status'), 3), name_of(s).lower()), 'name': name_of(s).lower(),
+        return {'waiting': (RANK[group_of(s)], name_of(s).lower()), 'name': name_of(s).lower(),
                 'recent': -(s.get('statusUpdatedAt') or 0), 'newest': -(s.get('startedAt') or 0)}[sort]
-    groups = [(root, sorted((s for s in ss if keep(root, s)), key=key)) for root, ss in repos]
-    groups = [(root, ss) for root, ss in groups if ss]
-    return sorted(groups, key=lambda g: (finished_last and g[0] in finished,
-                                         os.path.basename(g[0]).lower() if sort == 'name' else key(g[1][0])))
+    waiting, mains = [], {}
+    for root, ss in repos:
+        kept = sorted((s for s in ss if show in ('all', group_of(s)) and matches(root, s, text)), key=key)
+        waiting += [(s, root) for s in kept if group_of(s) == 'waiting']
+        mains.setdefault(main_checkout(root), {})[root] = (len(ss), [s for s in kept if group_of(s) != 'waiting'])
+    rows = [('needs', 'needs', len(waiting))] if waiting else []
+    if 'needs' not in folded:
+        rows += [('chat', s, root, 'needs') for s, root in sorted(waiting, key=lambda w: key(w[0]))]
+    blocks = []
+    for main, roots in mains.items():
+        items, count = [], 0  # (sort key, rows)
+        for root, (total, ss) in roots.items():
+            count += len(ss)
+            last = finished_last and root in finished
+            if ss and root != main and total > 1:
+                items.append(((last, os.path.basename(root).lower() if sort == 'name' else key(ss[0])), [('tree', root, len(ss))] +
+                              ([] if root in folded else [('chat', s, root, 'tree') for s in ss])))
+            else:
+                items += [((last, key(s)), [('chat', s, root, 'repo')]) for s in ss]
+        items.sort(key=lambda item: item[0])
+        empty = sorted(path for path, branch in trees.get(main, []) if show == 'all' and path not in roots
+                       and text.lower() in f'{path} {branch}'.lower())
+        merged = [path for path in empty if path in finished]
+        under = [row for _, item in items for row in item] + [('bare', path) for path in empty if path not in finished]
+        if merged:
+            under.append(('merged', main, merged))
+            if text or f'merged:{main}' in folded:
+                under += [('bare', path) for path in merged]
+        if under or (show == 'all' and not text):
+            name = os.path.basename(main).lower()
+            order = (0, name) if sort == 'name' else (0, items[0][0], name) if items else (1, name)
+            blocks.append((order, [('repo', main, count)] + ([] if main in folded else under)))
+    return rows + [row for _, block in sorted(blocks, key=lambda block: block[0]) for row in block]
+
+
+def age_text(ms, now):
+    """How long ago ms (Claude's timestamps are in milliseconds) was: now, 2m, 3h, 1d."""
+    minutes = int(now - ms / 1000) // 60 if ms else None
+    return ('' if minutes is None else 'now' if minutes < 1 else f'{minutes}m' if minutes < 60 else
+            f'{minutes // 60}h' if minutes < 1440 else f'{minutes // 1440}d')
+
+
+def stage_text(stage):
+    """A stored stage (local, qa0 … qa11, review, prod) as (its key in STAGES, its label), else None."""
+    base = (stage or '').rstrip('0123456789')
+    return (base, f'{STAGES[base]} {stage[len(base):]}'.strip()) if base in STAGES else None
+
+
+def next_counts(wanted, counts, now):
+    """The folders to count changed files in now, at most two: new ones, then those whose chats changed status,
+    then the longest ago. wanted = {root: (last status change, a chat works there)}, counts = _counts."""
+    def due(root):
+        changed, busy = wanted[root]
+        return root not in counts or counts[root][1] != changed or now - counts[root][0] >= (15 if busy else 60)
+    return sorted(filter(due, wanted), key=lambda root: (root in counts, root in counts and counts[root][1] == wanted[root][0],
+                                                         counts[root][0] if root in counts else 0))[:2]
 
 
 def neighbour(ids, current, d):
@@ -1074,9 +1172,10 @@ class Window(Adw.ApplicationWindow):
         if self.state.get('maximized'):
             self.maximize()
         self.pages, self.repos, self.act = {}, [], None
-        self.sig = self.diff_sig = self.team_sig = self.viewer_key = None
+        self.diff_sig = self.team_sig = self.viewer_key = None
         self.viewer, self.open_files, self.busy, self.again = None, set(), False, False
-        self.misses, self.rows = 0, {}  # rows: the Projects rows, by folder or (pid, session id)
+        self.misses = 0
+        self.rows, self.order = {}, []  # the Projects rows by (pid, session id) or (kind, folder); their keys as last sorted
         self.trees, self.branches, self.prs, self.waiting = {}, {}, {}, None
 
         header = Adw.HeaderBar()
@@ -1095,9 +1194,6 @@ class Window(Adw.ApplicationWindow):
             a = Gio.SimpleAction.new(action, None)
             a.connect('activate', lambda *_, fn=fn: fn())
             self.add_action(a)
-        a = Gio.SimpleAction.new('stage', GLib.VariantType('s'))
-        a.connect('activate', lambda _, v: self.set_stage(*v.unpack().split(':')))
-        self.add_action(a)
         header.pack_end(Gtk.MenuButton(icon_name='open-menu-symbolic', menu_model=menu, tooltip_text='Menu'))
         self.btn_update = Gtk.Button(icon_name='view-refresh-symbolic', tooltip_text='Check for updates',
                                      visible=os.path.isdir(f'{REPO}/.git'))
@@ -1117,10 +1213,15 @@ class Window(Adw.ApplicationWindow):
 
         # left: projects
         self.projects = Gtk.ListBox(css_classes=['navigation-sidebar'], activate_on_single_click=True)
-        self.projects.connect('row-activated', lambda _, row: self.open_session(row.session) if hasattr(row, 'session')
-                              else self.fold_project(row.root) if hasattr(row, 'root') else None)
+        self.projects.connect('row-activated', lambda _, row: row.go())
         self.projects.set_sort_func(lambda a, b: a.pos - b.pos)
-        self.projects.set_placeholder(label('No Claude chats running', 'dim-label', margin_start=12, margin_top=12))
+        nothing = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin_top=28)
+        self.nothing = Gtk.Label(css_classes=['ccc-sub'])
+        self.show_all = Gtk.Button(label='Show all', halign=Gtk.Align.CENTER)
+        self.show_all.connect('clicked', lambda *_: self.clear_filter())
+        nothing.append(self.nothing)
+        nothing.append(self.show_all)
+        self.projects.set_placeholder(nothing)
         folder = Gtk.Button(label='New chat in folder…', css_classes=['flat'], margin_start=6, margin_end=6,
                             margin_top=6, margin_bottom=6)
         folder.connect('clicked', lambda *_: self.pick_folder())
@@ -1128,21 +1229,31 @@ class Window(Adw.ApplicationWindow):
                                      margin_bottom=6)
         worktree_folder.connect('clicked', lambda *_: self.pick_worktree_repo())
         left_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        self.filter = Gtk.SearchEntry(placeholder_text='Filter chats', margin_start=8, margin_end=8, margin_top=8)
-        self.filter.connect('search-changed', lambda *_: self.redraw_projects())
+        self.filter = Gtk.SearchEntry(placeholder_text='Search chats', margin_start=8, margin_end=8, margin_top=8)
+        self.filter.connect('search-changed', lambda *_: self.draw_projects())
         left_body.append(self.filter)
+        chips = Gtk.Box(spacing=2, margin_start=8, margin_end=8, margin_top=6, margin_bottom=2)
+        left_body.append(chips)
         left_body.append(scrolled(self.projects))
         left_body.append(folder)
         left_body.append(worktree_folder)
         menu = Gio.Menu()
-        for title, action, choices in (('Sort', 'sort', SORTS), ('Show', 'show', SHOWS)):
-            section = Gio.Menu()
-            for value, text in choices:
-                section.append(text, f'win.{action}::{value}')
-            menu.append_section(title, section)
+        section = Gio.Menu()
+        for value, text in SORTS:
+            section.append(text, f'win.sort::{value}')
+        menu.append_section('Sort', section)
+        for action, choices in (('sort', SORTS), ('show', SHOWS)):
             a = Gio.SimpleAction.new_stateful(action, GLib.VariantType('s'), GLib.Variant('s', self.state.get(action, choices[0][0])))
             a.connect('change-state', self.set_order)
             self.add_action(a)
+        self.chips = {}
+        for value, text in SHOWS:  # the word gives way when the pane is narrow, the number doesn't
+            chip = Gtk.Box(spacing=5, halign=Gtk.Align.CENTER)
+            chip.append(label(text, ellipsize=Pango.EllipsizeMode.END))
+            self.chips[value] = label('0', 'heading', *{'waiting': ['ccc-amber'], 'busy': ['ccc-blue']}.get(value, []))
+            chip.append(self.chips[value])
+            chips.append(Gtk.ToggleButton(child=chip, action_name='win.show', action_target=GLib.Variant('s', value), hexpand=True,
+                                          css_classes=['flat', 'ccc-chip'], tooltip_text=f'Show: {text}'))
         menu.append_section(None, Gio.Menu())
         menu.append('Finished worktrees last (PR merged)', 'win.finished-last')
         a = Gio.SimpleAction.new_stateful('finished-last', None, GLib.Variant('b', self.state.get('finished-last', True)))
@@ -1150,9 +1261,8 @@ class Window(Adw.ApplicationWindow):
         a.connect('activate', lambda a, _: a.change_state(GLib.Variant('b', not a.get_state().get_boolean())))
         self.add_action(a)
         head = Gtk.Box(spacing=4)
-        self.projects_title = label('Projects', 'heading', hexpand=True)
-        head.append(self.projects_title)
-        head.append(Gtk.MenuButton(icon_name='view-sort-descending-symbolic', menu_model=menu, tooltip_text='Sort and filter',
+        head.append(label('Projects', 'heading', hexpand=True))
+        head.append(Gtk.MenuButton(icon_name='view-sort-descending-symbolic', menu_model=menu, tooltip_text='Sort',
                                    css_classes=['flat', 'circular']))
         self.finished = set()
         self.left = panel(head, left_body, lambda: self.btn_projects.set_active(False))
@@ -1477,7 +1587,6 @@ class Window(Adw.ApplicationWindow):
         if self.act and self.unread(self.act):
             self.state['chats'][self.act['sessionId']]['unread'] = False
         self.draw_title()
-        self.sig = None
         self.tick()
 
     def page_gone(self, page):
@@ -1494,7 +1603,6 @@ class Window(Adw.ApplicationWindow):
                 self.sync_term()
                 self.act = None
                 self.draw_title()
-        self.sig = None
         self.tick()
 
     def open_session(self, s):
@@ -1706,7 +1814,6 @@ class Window(Adw.ApplicationWindow):
                 subprocess.run(['git', '-C', main, 'branch', '-D', branch], capture_output=True)
         deleted = len(roots) - len(failed)
         self.toast('; '.join(([f'Deleted {deleted} worktree(s)'] if deleted else []) + failed))
-        self.sig = None
         self.tick()
         return False
 
@@ -1795,6 +1902,10 @@ class Window(Adw.ApplicationWindow):
         trees = {main: worktrees(main) for main in mains if os.path.isdir(os.path.join(main, '.git'))}
         branches = {path: branch for listed in trees.values() for path, branch in listed}
         prs = {path: pr_of(path, branch) for path, branch in branches.items()}
+        wanted = {root: (max(s.get('statusUpdatedAt') or 0 for s in ss), any(s.get('status') == 'busy' for s in ss))
+                  for root, ss in repos}
+        for root in next_counts(wanted, _counts, time.time()):
+            _counts[root] = (time.time(), wanted[root][0], count_changes(root))
         GLib.idle_add(self.apply, slot, repos, act, files, view, trees, branches, prs)
 
     def apply(self, slot, repos, act, files, view, trees, branches, prs):
@@ -1853,7 +1964,11 @@ class Window(Adw.ApplicationWindow):
     def set_order(self, action, value):
         action.set_state(value)
         self.state[action.get_name()] = value.unpack()
-        self.redraw_projects()
+        self.draw_projects()
+
+    def clear_filter(self):
+        self.filter.set_text('')
+        self.lookup_action('show').change_state(GLib.Variant('s', 'all'))
 
     def set_stage(self, sid, key):
         stages = self.state.setdefault('stages', {})  # ponytail: never pruned, a few bytes per chat
@@ -1862,177 +1977,242 @@ class Window(Adw.ApplicationWindow):
         else:
             stages.pop(sid, None)
         self.write_state()
-        self.redraw_projects()
+        self.draw_projects()
 
-    def fold_project(self, root):
-        folded = set(self.state.get('collapsed', []))
-        folded ^= {root}
-        self.state['collapsed'] = sorted(folded)
-        self.redraw_projects()
-
-    def redraw_projects(self):
-        self.sig = None
+    def fold(self, key):
+        self.state['collapsed'] = sorted(set(self.state.get('collapsed', [])) ^ {key})
         self.draw_projects()
 
     def draw_projects(self):
-        here = self.act and self.act['pid']
-        groups = arrange(self.repos, self.finished, self.state.get('sort', 'waiting'), self.state.get('show', 'all'),
-                         self.state.get('finished-last', True), self.filter.get_text())
-        folded = set(self.state.get('collapsed', []))
-        text = self.filter.get_text().lower()
-        listed = self.state.get('show', 'all') == 'all'  # worktrees without chats only under "All chats"
-        sig = (here, folded, text, listed, self.trees, self.branches, [pr_chip(pr) for pr in self.prs.values()],
-               [(root, root in self.finished, [(s['sessionId'], s['pid'], s['slot'], s['pane'], name_of(s), where(s, self.unread(s)),
-                                                self.state.get('stages', {}).get(s['sessionId'])) for s in ss]) for root, ss in groups])
-        if sig == self.sig:
-            return
-        self.sig = sig
-        waiting = sum(1 for _, ss in self.repos for s in ss if s.get('status') == 'waiting')
-        self.projects_title.set_label(f'Projects · {waiting} waiting' if waiting else 'Projects')
-        repos = {}  # main checkout -> [(root, chats)]: the repo itself, then its worktrees
-        for root, ss in groups:
-            repos.setdefault(main_checkout(root), []).append((root, ss))
-        rows = []
-        for repo, trees in repos.items():
-            own = next((ss for root, ss in trees if root == repo), [])
-            # worktrees with chats in the chosen order, then the ones without chats by name
-            chatless = sorted(path for path, _ in self.trees.get(repo, [])
-                              if listed and path not in dict(trees) and (not text or text in path.lower()))
-            trees = [(repo, own)] + [(root, ss) for root, ss in trees if root != repo] + [(path, []) for path in chatless]
-            rows.append((repo, own, False, [s for _, ss in trees for s in ss]))
-            if repo not in folded:
-                rows += [(root, ss, True, ss) for root, ss in trees[1:]]
-        # a row lives as long as its repo, worktree or chat is listed, so its open menu and focus survive
+        """Bring the Projects rows up to date. A row lives as long as what it shows is listed and only what changed on
+        it is set, so its open menu and its focus survive."""
+        text, folded = self.filter.get_text().strip(), set(self.state.get('collapsed', []))
+        for group, count in chip_counts(self.repos, text).items():
+            self.chips[group].set_label(str(count))
+        self.nothing.set_label('No chats match' if self.repos else 'No Claude chats running')
+        self.show_all.set_visible(bool(self.repos))
         old, self.rows = self.rows, {}
-
-        def place(key, make):
-            row = self.rows[key] = old.pop(key, None) or make()
+        for kind, what, *more in layout(self.repos, self.trees, self.finished, folded, self.state.get('sort', 'waiting'),
+                                        self.state.get('show', 'all'), self.state.get('finished-last', True), text):
+            key = (what['pid'], what['sessionId']) if kind == 'chat' else (kind, what)
+            row = self.rows[key] = old.pop(key, None) or (self.chat_row() if kind == 'chat' else self.head_row(kind, what))
             row.pos = len(self.rows)
-            return row
-        for root, ss, worktree, under in rows:
-            self.fill_head(place(root, lambda: self.head_row(root, worktree)), under, root in folded)
-            for s in [] if root in folded else ss:
-                self.fill_chat(place((s['pid'], s['sessionId']), lambda: self.chat_row(s['sessionId'])), s, worktree)
+            if kind == 'chat':
+                row.session, row.root = what, more[0]
+                face, fill = self.chat_face(*more, what), self.fill_chat
+            else:
+                face, fill = self.head_face(kind, what, folded, *more), self.fill_head
+            if face != row.face:
+                row.face = face
+                fill(row, *face)
         for row in old.values():
             self.projects.remove(row)
         for row in self.rows.values():
             if not row.get_parent():
                 self.projects.append(row)
-        if any(row.pick.get_active() for row in self.rows.values() if hasattr(row, 'session')):
-            self.sig = None  # a menu closes when its row moves out of view: put the rows in order once it's closed
-        else:
+        # a menu closes when its row moves out of view: the rows are put in order once it's closed
+        if list(self.rows) != self.order and not any(row.more and row.more.get_active() for row in self.rows.values()):
             self.projects.invalidate_sort()  # moves rows by pos without taking them out of the list
+            self.order = list(self.rows)
+        here = self.act and self.act['pid']
         self.projects.select_row(next((row for key, row in self.rows.items() if key[0] == here), None))
 
-    def head_row(self, root, worktree):
-        """A repo or worktree row. A tree: the repo, then its own chats and its worktrees one step in, a worktree's
-        chats two steps in."""
-        name = os.path.basename(root) or root
-        head = Gtk.Box(spacing=6, margin_top=4 if worktree else 10, margin_start=18 if worktree else 0,
-                       css_classes=['ccc-branch'] if worktree else [])
-        row = Gtk.ListBoxRow(child=head, selectable=False, tooltip_text='Click to fold / unfold')
-        row.root, row.merged = root, []
-        row.arrow = Gtk.Image()
-        row.name = label(name, 'heading', hexpand=True, ellipsize=Pango.EllipsizeMode.END, tooltip_text=root)
-        row.branch = label('', 'dim-label', 'caption', ellipsize=Pango.EllipsizeMode.END, max_width_chars=14)
-        row.alert = Gtk.Box(valign=Gtk.Align.CENTER, css_classes=['ccc-lamp', 'waiting'],
-                            tooltip_text='A chat here is waiting for you')
-        row.count = label('', 'dim-label', 'caption')
-        row.chip = label('')
-        add = Gtk.Button(icon_name='list-add-symbolic', tooltip_text=f'New chat in {name}', css_classes=['flat', 'circular'])
-        add.connect('clicked', lambda *_: self.new_named_chat(cwd=root))
-        if worktree:
-            row.tree = Gtk.Button(icon_name='user-trash-symbolic', tooltip_text=f'Delete worktree {name}',
-                                  css_classes=['flat', 'circular'])
-            row.tree.connect('clicked', lambda *_: self.delete_worktrees([root]))
+    def head_row(self, kind, what):
+        """A row that isn't a chat: see layout()."""
+        box = Gtk.Box(spacing=8)
+        row = Gtk.ListBoxRow(child=box, selectable=False, css_classes=['ccc-group'])
+        row.face, row.root, row.more, row.arrow, row.merged = None, what, None, None, []
+        name = {'needs': 'Needs you', 'merged': ''}.get(kind, os.path.basename(what) or what)
+        if kind == 'bare':
+            row.go = lambda: self.new_named_chat(cwd=what)
+            box.set_margin_start(22)
+            row.set_tooltip_text(f'{what}\nNo chat here: click to start one')
         else:
-            row.tree = Gtk.Button(icon_name='folder-new-symbolic', tooltip_text=f'New chat in a new worktree of {name}',
-                                  css_classes=['flat', 'circular'], visible=os.path.isdir(os.path.join(root, '.git')))
-            row.tree.connect('clicked', lambda *_: self.new_worktree(root))
-        row.clean = Gtk.Button(icon_name='edit-clear-all-symbolic', css_classes=['flat', 'circular'])
-        row.clean.connect('clicked', lambda *_: self.delete_worktrees(row.merged))
-        for w in (row.arrow, row.name, row.branch, row.alert, row.count, row.chip, add, row.tree, row.clean):
-            head.append(w)
+            row.go = lambda: self.fold(f'merged:{what}' if kind == 'merged' else what)
+            row.arrow = Gtk.Image()
+            box.append(row.arrow)
+            row.set_tooltip_text(('' if kind in ('needs', 'merged') else what + '\n') + 'Click to fold / unfold')
+        row.name = label(name, {'needs': 'ccc-amber', 'repo': '', 'tree': ''}.get(kind, 'ccc-sub'),
+                         'caption' if kind == 'merged' else 'body' if kind == 'bare' else 'caption-heading',
+                         ellipsize=Pango.EllipsizeMode.END)
+        row.count, row.chip = label('', 'caption', 'ccc-sub', hexpand=True), label('')
+        for w in (row.name, row.count, row.chip):
+            box.append(w)
+        if kind == 'repo':
+            buttons = [('list-add-symbolic', f'New chat in {name}', lambda: self.new_named_chat(cwd=what))]
+            if os.path.isdir(os.path.join(what, '.git')):
+                buttons.append(('folder-new-symbolic', f'New chat in a new worktree of {name}', lambda: self.new_worktree(what)))
+            for icon, tip, fn in buttons:
+                button = flat_button(icon, tip, fn)
+                button.add_css_class('ccc-more')
+                box.append(button)
+        elif kind == 'merged':
+            clean = Gtk.Button(label='Clean up…', css_classes=['flat', 'ccc-clean'], tooltip_text='Delete these worktrees')
+            clean.connect('clicked', lambda *_: self.delete_worktrees(row.merged))
+            box.append(clean)
+        elif kind != 'needs':
+            box.append(self.more_button(row))
         return row
 
-    def fill_head(self, row, under, folded):
-        """What can change on a repo or worktree row; under = the chats a folded one hides."""
-        root = row.root
-        row.arrow.set_from_icon_name('pan-end-symbolic' if folded else 'pan-down-symbolic')
-        row.name.set_css_classes(['heading'] if under else ['heading', 'dim-label'])
-        branch = self.branches.get(root)
-        row.branch.set_visible(bool(branch) and branch != os.path.basename(root))
-        row.branch.set_label(branch or '')
-        row.branch.set_tooltip_text(f'Branch {branch}')
-        row.alert.set_visible(folded and any(s.get('status') == 'waiting' for s in under))
-        row.count.set_visible(folded)
-        row.count.set_label(str(len(under)))
-        (row.get_child().add_css_class if root in self.finished else row.get_child().remove_css_class)('dim-label')
-        chip = pr_chip(self.prs.get(root))
+    def head_face(self, kind, what, folded, more=None):
+        """What can change on a head_row; more = its number of chats, or the merged worktrees."""
+        shut = f'merged:{what}' not in folded if kind == 'merged' else what in folded
+        return (shut, f"{len(more)} merged worktree{'s' if len(more) > 1 else ''}" if kind == 'merged' else '',
+                str(more) if shut and kind != 'merged' and more else '', pr_chip(self.prs.get(what)),
+                more if kind == 'merged' else [])
+
+    def fill_head(self, row, shut, name, count, chip, merged):
+        if row.arrow:
+            row.arrow.set_from_icon_name('pan-end-symbolic' if shut else 'pan-down-symbolic')
+        if name:
+            row.name.set_label(name)
+        row.count.set_label(count)
         row.chip.set_visible(bool(chip))
         if chip:
             row.chip.set_label(chip[0])
             row.chip.set_css_classes(['caption', chip[1]])
-            row.chip.set_tooltip_text(self.prs[root]['url'])
-        row.merged = [path for path, _ in self.trees.get(root, []) if path in self.finished]
-        row.clean.set_visible(bool(row.merged))
-        row.clean.set_tooltip_text(f'Clean up {len(row.merged)} merged worktree(s)')
+        row.merged = merged
 
-    def chat_row(self, sid):
-        box = Gtk.Box(spacing=10, css_classes=['ccc-branch'])
-        row = Gtk.ListBoxRow(child=box)
-        row.stage = None
+    def chat_row(self):
+        """Two lines: name and age, then status, CI, changed files and stage."""
+        box = Gtk.Box(spacing=10)
+        row = Gtk.ListBoxRow(child=box, css_classes=['ccc-chat'])
+        row.face, row.go = None, lambda: self.open_session(row.session)
         row.lamp = Gtk.Box(valign=Gtk.Align.CENTER)
-        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True)
-        row.name = label('', ellipsize=Pango.EllipsizeMode.END)
-        row.where = label('', 'caption', 'ccc-sub', ellipsize=Pango.EllipsizeMode.END)
-        text.append(row.name)
-        text.append(row.where)
-        menu = Gio.Menu()
-        for key, name in [*STAGES.items(), ('', 'None')]:
-            if key == 'qa':  # QA runs on one of the stage envs: stored as qa0 … qa11
-                envs = Gio.Menu()
-                for n in range(12):
-                    envs.append(f'Stage {n}', f'win.stage::{sid}:qa{n}')
-                menu.append_submenu(name, envs)
-            else:
-                menu.append(name, f'win.stage::{sid}:{key}')
-        row.pick = Gtk.MenuButton(menu_model=menu, valign=Gtk.Align.CENTER, tooltip_text='Stage')
-        edit = Gtk.Button(icon_name='document-edit-symbolic', tooltip_text='Rename chat',
-                          css_classes=['flat', 'circular'], valign=Gtk.Align.CENTER)
-        edit.connect('clicked', lambda *_: self.rename(row.session))
-        close = Gtk.Button(icon_name='window-close-symbolic', tooltip_text='Close chat',
-                           css_classes=['flat', 'circular'], valign=Gtk.Align.CENTER)
-        close.connect('clicked', lambda *_: self.close_chat(row.session))
-        for w in (row.lamp, text, row.pick, edit, close):
-            box.append(w)
+        row.name = label('', hexpand=True, ellipsize=Pango.EllipsizeMode.END)
+        row.age = label('', 'caption', 'ccc-sub', 'ccc-age', halign=Gtk.Align.END)
+        row.where = label('', hexpand=True, ellipsize=Pango.EllipsizeMode.END)
+        row.ci, row.files = label('', 'caption'), label('', 'caption', 'ccc-sub')
+        row.stage = Gtk.Box(spacing=5)
+        row.stage.append(Gtk.Box(valign=Gtk.Align.CENTER, css_classes=['ccc-dot']))
+        row.stage.name = label('', 'caption')
+        row.stage.append(row.stage.name)
+        corner = Gtk.Overlay(child=row.age)  # the menu button takes the place of the age
+        corner.add_overlay(self.more_button(row))
+        corner.set_measure_overlay(row.more, True)
+        top, bottom = Gtk.Box(spacing=8), Gtk.Box(spacing=8)
+        for w in (row.name, corner):
+            top.append(w)
+        for w in (row.where, row.ci, row.files, row.stage):
+            bottom.append(w)
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER)
+        text.append(top)
+        text.append(bottom)
+        box.append(row.lamp)
+        box.append(text)
         return row
 
-    def fill_chat(self, row, s, worktree):
-        """What can change on a chat's row."""
-        row.session = s
-        lamp = lamp_of(s, self.unread(s))
-        row.get_child().set_margin_start(36 if worktree else 18)
+    def chat_face(self, root, under, s):
+        """What can change on a chat's row; under: see layout()."""
+        main, unread, pr = main_checkout(root), self.unread(s), self.prs.get(root)
+        branch = _heads.get(main, '') if root == main else self.branches.get(root, '')
+        # where a chat works, unless its name or the head over it says so
+        at = (os.path.basename(main) if under == 'needs' else branch if root == main else
+              os.path.basename(root) if under == 'repo' and os.path.basename(root) != name_of(s) else '')
+        files = _counts.get(root, (0, 0, None))[2]
+        stage = stage_text(self.state.get('stages', {}).get(s['sessionId']))
+        tip = '\n'.join(filter(None, (
+            name_of(s), where(s, unread), s['cwd'].replace(HOME, '~', 1), branch and f'Branch {branch}',
+            pr and f'PR {pr_chip(pr)[0]}', files and f"{files} changed file{'s' if files > 1 else ''}", stage and f'Stage: {stage[1]}')))
+        return (lamp_of(s, unread), name_of(s), age_text(s.get('statusUpdatedAt'), time.time()), where(s, unread, at),
+                ci_chip(pr), f'±{files}' if files else '', stage, under == 'tree', tip)
+
+    def fill_chat(self, row, lamp, name, age, status, ci, files, stage, inset, tip):
+        row.get_child().set_margin_start(22 if inset else 0)
+        row.set_tooltip_text(tip)
         row.lamp.set_css_classes(['ccc-lamp', lamp])
-        row.name.set_label(name_of(s))
-        row.name.set_css_classes(['heading' if lamp in ('waiting', 'unread') else 'body'])
-        row.where.set_label(where(s, self.unread(s)))
-        row.where.get_parent().set_tooltip_text(f'{name_of(s)}\n{row.where.get_label()}')
         (row.add_css_class if lamp == 'waiting' else row.remove_css_class)('ccc-waiting')
-        stage = self.state.get('stages', {}).get(s['sessionId']) or 'none'
-        if stage == row.stage:
-            return
-        row.stage = stage
-        base = stage.rstrip('0123456789')
-        if base in STAGES:
-            tag = Gtk.Box(spacing=5)
-            tag.append(Gtk.Box(valign=Gtk.Align.CENTER, css_classes=['ccc-dot']))
-            tag.append(label(STAGES[base] + (f' · {stage[len(base):]}' if stage != base else '')))
-            row.pick.set_child(tag)
-            row.pick.set_css_classes(['flat', 'ccc-stage', f'ccc-stage-{base}'])
-        else:
-            row.pick.set_icon_name('emoji-flags-symbolic')
-            row.pick.set_css_classes(['flat', 'circular'])
+        row.name.set_label(name)
+        row.name.set_css_classes(['heading' if lamp in ('waiting', 'unread') else 'body'])
+        row.age.set_label(age)
+        row.where.set_label(status)
+        row.where.set_css_classes(['caption', {'waiting': 'ccc-amber', 'unread': 'ccc-blue'}.get(lamp, 'ccc-sub')])
+        row.ci.set_visible(bool(ci))
+        if ci:
+            row.ci.set_label(ci[0])
+            row.ci.set_css_classes(['caption', ci[1]])
+        row.files.set_visible(bool(files))
+        row.files.set_label(files)
+        row.stage.set_visible(bool(stage))
+        if stage:
+            row.stage.set_css_classes([f'ccc-stage-{stage[0]}'])
+            row.stage.name.set_label(stage[1])
+
+    def more_button(self, row):
+        """The ⋮ of a row, shown while the pointer or the focus is on the row; a right-click opens its menu too."""
+        row.more = Gtk.MenuButton(icon_name='view-more-symbolic', tooltip_text='Actions', css_classes=['flat', 'ccc-more'],
+                                  halign=Gtk.Align.END, valign=Gtk.Align.CENTER)
+        row.more.set_create_popup_func(lambda button: button.set_popover(self.row_menu(row)))
+
+        def toggled(button, _):
+            (row.add_css_class if button.get_active() else row.remove_css_class)('ccc-open')
+            row.set_has_tooltip(not button.get_active())  # it would cover the menu
+        row.more.connect('notify::active', toggled)
+        right = Gtk.GestureClick(button=3)
+        right.connect('pressed', lambda *_: row.more.popup())
+        row.add_controller(right)
+        return row.more
+
+    def row_menu(self, row):
+        """The menu of a chat, or of a worktree with none or several; made anew each time it opens."""
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        menu = Gtk.Popover(child=box, css_classes=['menu', 'ccc-menu'])
+
+        def item(text, keys, fn, *classes):
+            line = Gtk.Box(spacing=24)
+            line.append(label(text, hexpand=True))
+            line.append(label(keys, 'ccc-sub'))
+            button = Gtk.Button(child=line, css_classes=['flat', *classes])
+            button.connect('clicked', lambda *_: (menu.popdown(), fn()))
+            box.append(button)
+        s, root = getattr(row, 'session', None), row.root
+        if s:
+            item('Rename', 'Alt+R', lambda: self.rename(row.session))
+        item('New chat here', 'Alt+N', lambda: self.new_named_chat(cwd=s['cwd'] if s else root))
+        if pr := self.prs.get(root):
+            item('Open pull request', '', lambda: open_uri(pr['url']))
+        if s:
+            box.append(Gtk.Separator())
+            box.append(self.stage_picker(s['sessionId']))
+        box.append(Gtk.Separator())
+        if s:
+            item('Close chat…', 'Alt+X', lambda: self.close_chat(row.session), 'error')
+        if main_checkout(root) != root:
+            item('Delete worktree…', '', lambda: self.delete_worktrees([root]), 'error')
+        return menu
+
+    def stage_picker(self, sid):
+        """The stages, and under QA the stage env it runs on, 0-11: stored as qa0 … qa11."""
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, css_classes=['ccc-stages'])
+        box.append(label('Stage', 'caption', 'ccc-sub'))
+        bases, envs, buttons = Gtk.Box(spacing=4), Gtk.Grid(column_spacing=4, row_spacing=4, column_homogeneous=True), {}
+        for key, text in (('', 'None'), *STAGES.items(), *((f'qa{n}', str(n)) for n in range(12))):
+            buttons[key] = Gtk.ToggleButton(label=text, css_classes=['caption'])
+            buttons[key].connect('clicked', lambda _, key=key: pick(key))
+            if key[2:].isdigit():
+                buttons[key].set_tooltip_text(f'QA stage {text}')
+                envs.attach(buttons[key], int(text) % 6, int(text) // 6, 1, 1)
+            else:
+                bases.append(buttons[key])
+        box.append(bases)
+        box.append(envs)
+
+        def current():
+            return self.state.get('stages', {}).get(sid, '')
+
+        def show():
+            for key, button in buttons.items():
+                button.set_active(key == current() or key == 'qa' and current().startswith('qa'))
+            envs.set_visible(current().startswith('qa'))
+
+        def pick(key):
+            if key != 'qa':
+                self.set_stage(sid, key)
+            elif not current().startswith('qa'):
+                self.set_stage(sid, 'qa0')
+            show()
+        show()
+        return box
 
     def draw_diff(self, files):
         sig = [(f['path'], f['status'], f['lines']) for f in files]
@@ -2151,9 +2331,22 @@ class App(Adw.Application):
             paned > separator { min-width: 6px; min-height: 6px; background: alpha(currentColor, 0.12); box-shadow: none;
                                 transition: background 120ms ease-out; }
             paned > separator:hover, paned > separator.ccc-hot { background: @accent_bg_color; }
-            .ccc-branch { border-left: 1px solid alpha(currentColor, 0.18); padding-left: 8px; }
-            row.ccc-waiting { background: alpha(#f5c211, 0.16); box-shadow: inset 3px 0 mix(#f5c211, @window_fg_color, 0.3); }
+            .ccc-chip { padding: 2px 5px; min-height: 24px; min-width: 0; font-size: 0.86em; font-weight: normal; }
+            row.ccc-chat { padding: 4px 6px 5px 10px; }
+            row.ccc-group { padding: 0 6px 0 8px; min-height: 30px; }
+            row.ccc-waiting { background: alpha(#f5c211, 0.16); }
             row.ccc-waiting:selected { background: alpha(#f5c211, 0.26); }
+            .ccc-amber { color: mix(#f5c211, @window_fg_color, 0.65); }
+            .ccc-blue { color: mix(#3584e4, @window_fg_color, 0.4); }
+            /* a row's buttons: there for the keyboard, seen on hover, focus, selection and while its menu is open */
+            row .ccc-more { opacity: 0; }
+            row:hover .ccc-more, row:focus-within .ccc-more, row:selected .ccc-more, row.ccc-open .ccc-more { opacity: 1; }
+            row:hover .ccc-age, row:focus-within .ccc-age, row:selected .ccc-age, row.ccc-open .ccc-age { opacity: 0; }
+            button.ccc-more, .ccc-more > button { min-width: 24px; min-height: 24px; padding: 0; }
+            .ccc-clean { min-height: 24px; padding: 0 8px; font-size: 0.86em; font-weight: normal; }
+            .ccc-menu button { font-weight: normal; padding: 4px 10px; min-height: 24px; }
+            .ccc-menu .ccc-stages { padding: 5px 10px 7px 10px; }
+            .ccc-menu .ccc-stages button { padding: 2px 8px; min-width: 0; }
             .ccc-sub { opacity: 0.8; }
             /* a chat's status; never the theme accent, which can be orange */
             .ccc-lamp { min-width: 12px; min-height: 12px; border-radius: 99px; }
@@ -2170,7 +2363,6 @@ class App(Adw.Application):
             .ccc-tab:hover { background: alpha(currentColor, 0.07); }
             .ccc-tab.active { background: alpha(currentColor, 0.15); }
             .ccc-tab button { min-height: 20px; min-width: 20px; padding: 0; }
-            menubutton.ccc-stage > button { min-height: 20px; padding: 0 8px; font-size: 0.8em; font-weight: normal; }
             /* mixed with the text color: lighter dots in the dark theme, darker ones in the light theme */
             .ccc-dot { min-width: 7px; min-height: 7px; border-radius: 99px; }
             .ccc-stage-local .ccc-dot { background: mix(#3584e4, @window_fg_color, 0.4); }

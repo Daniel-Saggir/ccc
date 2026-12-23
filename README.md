@@ -28,24 +28,31 @@ Open CCC from the app grid, or run `ccc-app`.
 
 ## What it does
 
-- **Projects:** every running chat, grouped by repo, with the repo's git worktrees
-  nested under it (worktrees without a chat too). Sort and filter from the menu at the top of the pane.
+- **Projects:** the chats that need you on top, then every other chat, grouped by repo. A worktree
+  with one chat is one row; one with several is a group you can fold. Worktrees without a chat are the dim
+  rows: click one to start a chat in it. Search, or filter with All / Needs you / Working / Idle; sort from
+  the menu at the top of the pane.
+- **Rows:** a chat's name and how long ago its status changed, then its status, its PR's CI result (`CI ✓`,
+  `CI ✗`, `merged`), the number of changed files (`±3`) and its stage. Hover for all of it, with the folder,
+  branch and PR.
+- **⋮** on a row (or a right-click): rename the chat, start another one there, open its pull request, set its
+  stage, close it, or delete its worktree.
 - **Status:** an amber dot marks a chat that needs you, a thick blue ring one that is working, a solid blue
   dot one that finished and that you haven't opened since, and a thin gray ring an idle one (dashed: a
   background chat; with a center dot: a chat running outside CCC).
-- **Named chats:** every new chat asks for a name (empty = none). ✎ on a chat renames it.
-- **Stages:** the flag on a chat marks its ticket Local (blue), QA on stage 0–11 (orange), Code Review
-  (purple) or Prod (green), shown as a colored dot and a label on the chat.
+- **Named chats:** every new chat asks for a name (empty = none). Alt+R or ⋮ renames it.
+- **Stages:** ⋮ on a chat marks its ticket Local (blue), QA on stage 0–11 (orange), Review (purple)
+  or Prod (green), shown as a colored dot and a label on the chat.
 - **Worktrees:**
   - The folder icon on a repo (or *New worktree in folder…*) creates
     `.claude/worktrees/<name>` on branch `<name>` (the existing branch, else a new one
     from `origin/master`). Before Claude starts, it links in what git ignores in the main
     checkout (`.claude/`, `CLAUDE.md` files, config overrides, `.env`, `node_modules`),
     so the chat starts with your settings and the services can run.
-  - Each worktree shows its branch and PR state (`open · CI ✓`, `draft`, `CI ✗`, `merged`).
-  - The trash icon deletes a worktree, the broom icon on a repo deletes all its merged
-    ones. Both close the worktree's chats first, skip a worktree with uncommitted files,
-    and can delete the branch too.
+  - A repo's merged worktrees without a chat fold into one row, *N merged worktrees*: click it to see them,
+    or *Clean up…* to delete them all.
+  - *Clean up…* and *Delete worktree…* (in ⋮) ask first, then close the worktree's chats, skip a worktree with
+    uncommitted files, and can delete the branch too.
 - **Changes:** the chat's `git diff`, file by file.
 - **Teammates:** a chat's agent team, live in tmux panes.
 - **Plan:** Alt+P shows the chat's plan file.
