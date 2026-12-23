@@ -570,6 +570,8 @@ def new_worktree(root, name):
     branch, else a new one from origin's default branch. What git ignores is linked in before Claude starts,
     so the chat gets the repo's .claude/ settings, CLAUDE.md files, config overrides and node_modules.
     Returns (its path, '') or (None, what went wrong)."""
+    if name.startswith('-'):
+        return None, 'A branch name can’t start with a dash'
     path = os.path.join(root, '.claude', 'worktrees', name)
     git = ['git', '-C', root]
     if subprocess.run([*git, 'rev-parse', '--verify', '--quiet', f'refs/heads/{name}'], capture_output=True).returncode == 0:
@@ -1124,6 +1126,7 @@ class NewChat(Adw.Dialog):
                 self.done(path, name)
             else:
                 self.fail(error)
+                self.name.grab_focus()  # an insensitive form loses the focus
         threading.Thread(target=work, daemon=True).start()
 
     def busy(self, on):
@@ -1955,6 +1958,9 @@ class Window(Adw.ApplicationWindow):
         self.tick()
 
     def open_session(self, s):
+        if not is_live(s):
+            self.toast(f'{name_of(s)} has ended')
+            return
         # the slot is noted on s right away, or opening it again before the next refresh would make a second one
         if s['slot']:
             if s['pane'] and any(o['slot'] == s['slot'] and o['pid'] != s['pid'] for _, ss in self.repos for o in ss):
