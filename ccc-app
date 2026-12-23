@@ -47,9 +47,9 @@ Ctrl+Shift+F   find in the terminal
 Ctrl+= / − / 0   bigger / smaller / normal text
 Right-click   copy, paste, open link, tabs
 Alt+←   show / hide the left pane (Projects)
-Alt+→   show / hide the right pane (Changes, Teammates, or their counts)
-Alt+D   show / hide Changes
-Alt+T   show / hide Teammates
+Alt+→   show / hide the right pane
+Alt+D   open / fold Changes
+Alt+T   open / fold Teammates
 Alt+P   the chat's plan (Ctrl+Shift+V: preview / code)
 Ctrl+Shift+C / V   copy / paste
 Shift+drag   select text in a terminal
@@ -57,6 +57,7 @@ Shift+drag   select text in a terminal
 In Projects: amber = needs you, thick blue ring = working, solid blue = finished and not opened since,
 thin gray ring = idle (dashed: a background chat, with a center dot: runs outside CCC). ±3 = 3 changed files.
 ⋮ or right-click on a row: rename, new chat, pull request, stage, close, delete worktree.
+In Changes: click a line, or press Enter on it, to write a note for Claude (Esc: cancel).
 Closing the window keeps every chat running.'''
 
 
@@ -160,31 +161,52 @@ def load():
     return sorted((root, sorted(ss, key=lambda s: s.get('name') or '')) for root, ss in repos.items())
 
 
-def git_diff(cwd):
-    diff = subprocess.run(['git', '--no-optional-locks', '-C', cwd, 'diff', 'HEAD'], capture_output=True, text=True).stdout
-    status = subprocess.run(['git', '--no-optional-locks', '-C', cwd, 'status', '--porcelain', '-uall'],
-                            capture_output=True, text=True).stdout
+MAX_LINES, MAX_FILES = 3000, 300  # what Changes draws, per file and in all: more would freeze the window
+
+
+def git_diff(cwd, commit='HEAD'):
+    """The files that differ between a commit and the working tree, untracked ones too. 'lines' stops at MAX_LINES
+    (more = how many were left out); adds and dels count them all."""
+    def git(*args):  # git's own options, so the user's git config can't change what is parsed here
+        return subprocess.run(['git', '--no-optional-locks', '-c', 'core.quotePath=false', '-C', cwd, *args],
+                              capture_output=True, text=True, errors='replace').stdout
     files = []
-    for chunk in diff.split('\ndiff --git '):
-        chunk = chunk.removeprefix('diff --git ')
-        if not chunk.strip():
-            continue
-        head = chunk.split('\n', 1)[0]
-        at = chunk.find('\n@@')
-        hunks = chunk[at + 1:].splitlines() if at >= 0 else []
-        files.append({'path': head[head.rfind(' b/') + 3:], 'status': 'M', 'lines': hunks,
+    diff = git('diff', '--no-color', '--no-ext-diff', '--no-relative', '--src-prefix=a/', '--dst-prefix=b/', commit)
+    for chunk in ('\n' + diff).split('\ndiff --git ')[1:]:
+        head, _, hunks = chunk.partition('\n@@')
+        hunks = ('@@' + hunks).removesuffix('\n').split('\n') if hunks else []
+        name = head.split('\n', 1)[0]
+        status = next((letter for letter, line in (('A', '\nnew file'), ('D', '\ndeleted file'), ('R', '\nrename from')) if line in head), 'M')
+        files.append({'path': name[name.rfind(' b/') + 3:], 'status': status, 'lines': hunks[:MAX_LINES], 'more': len(hunks[MAX_LINES:]),
                       'adds': sum(1 for x in hunks if x.startswith('+')),
                       'dels': sum(1 for x in hunks if x.startswith('-'))})
-    for line in status.splitlines():
-        path = line[3:]
-        known = next((f for f in files if path.endswith(f['path'])), None)
-        if known:
-            known['status'] = line[:2].strip()
-        elif line.startswith('??'):
-            files.append(new_file(repo_root(cwd), path))
-        else:
-            files.append({'path': path, 'status': line[:2].strip(), 'lines': [], 'adds': 0, 'dels': 0})
+    known = {f['path'] for f in files}
+    entries = iter(git('status', '--porcelain', '-uall', '-z').split('\0'))
+    for entry in entries:
+        state, path = entry[:2].strip(), entry[3:]
+        if state[:1] in ('R', 'C'):
+            next(entries, None)  # the name it had
+        if not path or path in known or (state != '??' and commit != 'HEAD'):
+            continue
+        # ponytail: untracked files past MAX_FILES are listed as files, but their lines aren't counted
+        files.append(new_file(repo_root(cwd), path) if state == '??' and len(files) < MAX_FILES else
+                     {'path': path, 'status': 'U' if state == '??' else state, 'lines': [], 'more': 0, 'adds': 0, 'dels': 0})
     return files
+
+
+def branch_base(root, pr):
+    """Where a worktree's branch left its base, which is the PR's base or else origin's default branch:
+    (commit, base), or (None, why there is none). Nothing is fetched."""
+    def git(*args):
+        return subprocess.run(['git', '-C', root, *args], capture_output=True, text=True).stdout.strip()
+    bases = [f"origin/{pr['base']}"] if pr and pr.get('base') else []
+    bases.append(git('symbolic-ref', '--short', 'refs/remotes/origin/HEAD'))
+    for base in filter(None, bases):
+        commit = git('merge-base', f'refs/remotes/{base}', 'HEAD')
+        if commit:
+            return commit, base
+    return None, 'No base to compare with: ' + (' and '.join(f'{base} has no commit in common or isn’t here' for base in bases if base)
+                                               or 'origin has no default branch here (git remote set-head origin -a)')
 
 
 def new_file(root, path):
@@ -195,7 +217,84 @@ def new_file(root, path):
     except OSError:
         data = b'\0'
     lines = [] if b'\0' in data else ['+' + x for x in data.decode('utf-8', 'replace').splitlines()]
-    return {'path': path, 'status': 'U', 'lines': lines, 'adds': len(lines), 'dels': 0}
+    return {'path': path, 'status': 'U', 'lines': lines[:MAX_LINES], 'more': len(lines[MAX_LINES:]), 'adds': len(lines), 'dels': 0}
+
+
+def place_note(note, lines):
+    """The index of the diff line a note is on: the same text, nearest to where it was. None: that line is gone."""
+    return min((i for i, line in enumerate(lines) if line == note['line']), key=lambda i: abs(i - note['at']), default=None)
+
+
+def quoted(line):
+    text = line[1:].strip()
+    return ('removed line ' if line.startswith('-') else '') + f'"{text[:200]}{"…" if len(text) > 200 else ""}"'
+
+
+def notes_message(notes):
+    return 'Review notes:\n' + '\n'.join(f"  {n['file']}, {quoted(n['line'])}\n    {n['text']}" for n in notes)
+
+
+def clean(text):
+    """Text that is safe to type into a terminal: no control characters but new lines."""
+    return re.sub(r'[\x00-\x09\x0b-\x1f\x7f-\x9f]', '', text.expandtabs(4))
+
+
+DIM = re.compile(r'\x1b\[(?:\d+;)*2m.*?(?=\x1b\[(?:0|22)?m|$)')
+
+
+def has_draft(screen):
+    """Whether a chat's input box holds unsent text, from `tmux capture-pane -e`. Not sure = yes."""
+    lines = [re.sub(r'\x1b\[[\d;:]*m', '', DIM.sub('', line)).replace('\xa0', ' ').rstrip() for line in screen.splitlines()]
+    rules = [i for i, line in enumerate(lines) if line.startswith('─')]
+    box = lines[rules[-2] + 1:rules[-1]] if len(rules) > 1 else []
+    return box != ['❯']
+
+
+def cannot_type(s):
+    """(tmux pane, None), or (None, why nothing may be typed into this chat now). Everything is read anew."""
+    now = read_json(f"{HOME}/.claude/sessions/{s['pid']}.json")
+    if not is_live(s):
+        return None, 'the chat has ended'
+    if not now or now.get('sessionId') != s['sessionId']:
+        return None, 'its status can’t be read now, try again'
+    if now.get('status') == 'waiting':
+        return None, 'it is waiting for your answer'
+    st = stat(s['pid'])
+    if s['pane'] and st and st[2] != st[5]:  # its process group isn't its terminal's: Ctrl+Z, a shell would get the text
+        return None, 'it isn’t running in the foreground of its terminal'
+    # a background chat is typed into through the `claude attach` in its slot
+    target = s['pane'] or (s['slot'] and f"={s['slot']}:")
+    pane, _, mode = tmux('display-message', '-p', '-t', target, '#{pane_id} #{pane_in_mode}').partition(' ') if target else ('', '', '')
+    if not pane:
+        return None, 'it has no terminal CCC can type into; open it first'
+    return (None, 'its terminal is scrolled back; press q there first') if mode != '0' else (pane, None)
+
+
+def say(s, text, draft_ok=True):
+    """Type a message into a chat and press Enter: (error, whether it was only added to an unsent draft).
+    Takes half a second: not for the main thread."""
+    pane, error = cannot_type(s)
+    if error:
+        return error, False
+    draft = has_draft(tmux('capture-pane', '-p', '-e', '-t', pane))
+    if draft and not draft_ok:
+        return 'its input box isn’t empty', False
+    buffer = f'ccc-{uuid.uuid4().hex}'
+    for args in (['load-buffer', '-b', buffer, '-'], ['paste-buffer', '-p', '-r', '-b', buffer, '-t', pane]):
+        r = subprocess.run(['tmux', *args], input=clean(text), capture_output=True, text=True)
+        if r.returncode:
+            break
+    tmux('delete-buffer', '-b', buffer)
+    if r.returncode:
+        return r.stderr.strip() or 'tmux failed', False
+    if draft:
+        return None, True
+    time.sleep(0.5)  # an Enter right behind a paste can count as part of it
+    now, error = cannot_type(s)
+    if error or now != pane:
+        return f'the text is in the chat, but Enter wasn’t pressed: {error or "its terminal changed"}', False
+    r = subprocess.run(['tmux', 'send-keys', '-t', pane, 'Enter'], capture_output=True, text=True)
+    return (r.stderr.strip() or 'tmux failed') if r.returncode else None, False
 
 
 def name_of(s):
@@ -309,7 +408,7 @@ def pr_of(root, branch):
 def ask_pr(root, branch):
     pr = None
     try:
-        r = subprocess.run(['gh', 'pr', 'view', branch, '--json', 'state,isDraft,url,statusCheckRollup'], cwd=root,
+        r = subprocess.run(['gh', 'pr', 'view', branch, '--json', 'state,isDraft,url,baseRefName,statusCheckRollup'], cwd=root,
                            capture_output=True, text=True, timeout=20)
         data = json.loads(r.stdout) if r.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired, ValueError):
@@ -320,7 +419,7 @@ def ask_pr(root, branch):
                    for c in data.get('statusCheckRollup') or []}
         checks = ('failing' if results & FAILED else 'running' if results & {'PENDING', 'EXPECTED', ''} else
                   'passing' if results else None)
-        pr = {'state': data['state'], 'draft': data['isDraft'], 'url': data['url'], 'checks': checks}
+        pr = {'state': data['state'], 'draft': data['isDraft'], 'url': data['url'], 'checks': checks, 'base': data.get('baseRefName')}
     _prs[root] = (time.time(), pr)
     _asking.discard(root)
 
@@ -762,20 +861,86 @@ def scrolled(child):
     return Gtk.ScrolledWindow(child=child, vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
 
 
-def diff_view(lines):
+def diff_view(f, cards, pick):
+    """A file's diff. cards: {index of a line: [widgets to show under it]}, None = under the last one.
+    pick(index) runs on a click on a line, or Enter on it."""
     buf = Gtk.TextBuffer()
-    for tag, color in (('add', '#57e389'), ('del', '#f66151'), ('hunk', '#62a0ea')):
-        buf.create_tag(tag, foreground=color)
-    if not lines:
-        buf.set_text('(untracked or binary)')
-    for line in lines[:3000]:
-        tag = 'add' if line.startswith('+') else 'del' if line.startswith('-') else 'hunk' if line.startswith('@@') else None
+    for tag, color, back in (('add', '#8ff0a4', '#1f3a29'), ('del', '#ffa39b', '#452726'), ('hunk', '#99c1f1', None)):
+        buf.create_tag(tag, foreground=color, paragraph_background=back)
+    buf.create_tag('here', paragraph_background='#55555b')
+    view = Gtk.TextView(buffer=buf, editable=False, accepts_tab=False, css_classes=['ccc-diff'],
+                        left_margin=8, right_margin=8, top_margin=4, bottom_margin=12)
+    view.set_cursor_from_name('pointer')
+    view.at = []  # the diff line each line of the text shows, None for a card
+
+    def put(at, line, tag=None):
+        if view.at:
+            buf.insert(buf.get_end_iter(), '\n')
+        view.at.append(at)
         if tag:
-            buf.insert_with_tags_by_name(buf.get_end_iter(), line + '\n', tag)
+            buf.insert_with_tags_by_name(buf.get_end_iter(), line, tag)
         else:
-            buf.insert(buf.get_end_iter(), line + '\n')
-    view = Gtk.TextView(buffer=buf, editable=False, monospace=True, cursor_visible=False,
-                        left_margin=8, right_margin=8, top_margin=4, bottom_margin=4)
+            buf.insert(buf.get_end_iter(), line)
+
+    def attach(at):
+        for card in cards.get(at, ()):
+            put(None, '')
+            view.add_child_at_anchor(card, buf.create_child_anchor(buf.get_end_iter()))
+    for i, line in enumerate(f['lines']):
+        put(i, line if len(line) <= 1000 else line[:1000] + ' … (cut)',
+            {'+': 'add', '-': 'del', '@': 'hunk'}.get(line[:1]))
+        attach(i)
+    if not f['lines']:
+        put(None, '(no text to show: empty, binary or only renamed)')
+    if f['more']:
+        put(None, f"… {f['more']:,} more lines aren't shown")
+    attach(None)
+    buf.apply_tag(buf.create_tag(None, family='monospace'), *buf.get_bounds())  # not on the view: the notes in it would get it too
+    buf.place_cursor(buf.get_start_iter())
+
+    def choose(row):
+        at = view.at[row]
+        if at is not None and not f['lines'][at].startswith('@@'):
+            pick(at)
+
+    def clicked(gesture, n, x, y):
+        if n == 1 and not buf.get_has_selection():
+            choose(view.get_line_at_y(view.window_to_buffer_coords(Gtk.TextWindowType.WIDGET, x, y)[1])[0].get_line())
+
+    def moved(*_):  # mark the cursor's line, and keep it in sight: this view doesn't scroll by itself
+        buf.remove_tag_by_name('here', *buf.get_bounds())
+        view.set_cursor_visible(view.has_focus())
+        if not view.has_focus():
+            return
+        at = buf.get_iter_at_mark(buf.get_insert())
+        start = buf.get_iter_at_line(at.get_line())[1]
+        end = start.copy()
+        end.forward_line()
+        buf.apply_tag_by_name('here', start, end)
+        area, outer = view.get_iter_location(at), view.get_ancestor(Gtk.Viewport)
+        if not outer.get_scroll_to_focus():
+            return  # clicked: it is in sight
+        ok, r = view.compute_bounds(outer.get_child())
+        if ok:
+            top = r.get_y() + view.buffer_to_window_coords(Gtk.TextWindowType.WIDGET, 0, area.y)[1]
+            outer.get_vadjustment().clamp_page(top, top + area.height)
+
+    def pressed(*_):  # the click gives this view the focus, and the list would scroll to its top
+        outer = view.get_ancestor(Gtk.Viewport)
+        outer.set_scroll_to_focus(False)
+        GLib.idle_add(outer.set_scroll_to_focus, True)
+    press = Gtk.GestureClick(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+    press.connect('pressed', pressed)
+    view.add_controller(press)
+    click = Gtk.GestureClick()
+    click.connect('released', clicked)
+    view.add_controller(click)
+    keys = Gtk.ShortcutController()
+    for key in ('Return', 'KP_Enter'):
+        keys.add_shortcut(shortcut(key, lambda: choose(buf.get_iter_at_mark(buf.get_insert()).get_line())))
+    view.add_controller(keys)
+    buf.connect('notify::cursor-position', moved)
+    view.connect('notify::has-focus', moved)
     return Gtk.ScrolledWindow(child=view, vscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True)
 
 
@@ -1357,6 +1522,8 @@ class Page(Gtk.Paned):
         self.tabs.set_visible_child(view)
         for v in self.order:
             (v.tab.add_css_class if v is view else v.tab.remove_css_class)('active')
+        # once a new tab has its place in the bar
+        GLib.timeout_add(100, lambda: view in self.order and self.strip_scroll.get_child().scroll_to(view.tab, None))
         view.term.grab_focus()
 
     def cycle(self, d):
@@ -1419,8 +1586,11 @@ class Window(Adw.ApplicationWindow):
         if self.state.get('maximized'):
             self.maximize()
         self.pages, self.repos, self.act = {}, [], None
-        self.diff_sig = self.team_sig = self.viewer_key = None
+        self.team_sig = self.viewer_key = None
         self.viewer, self.open_files, self.busy, self.again = None, set(), False, False
+        # the drawn files of Changes by path; what work() last found; the note being written, its text so far and its field
+        self.files, self.changes, self.diff_of, self.diff_sig = {}, None, None, None
+        self.editing, self.draft, self.entry = None, '', None
         self.misses = 0
         self.rows, self.order = {}, []  # the Projects rows by (pid, session id) or (kind, folder); their keys as last sorted
         self.trees, self.branches, self.prs, self.waiting = {}, {}, {}, None
@@ -1436,8 +1606,8 @@ class Window(Adw.ApplicationWindow):
                     ('Show or hide the terminal', '<Alt>j', lambda: self.toggle_term(True)),
                     ('Show or hide Projects', '<Alt>Left', lambda: self.flip(self.btn_projects)),
                     ('Show or hide the right pane', '<Alt>Right', lambda: self.flip(self.btn_right)),
-                    ('Show or hide Changes', '<Alt>d', lambda: self.flip(self.btn_diff)),
-                    ('Show or hide Teammates', '<Alt>t', lambda: self.flip(self.btn_team)),
+                    ('Show or hide Changes', '<Alt>d', lambda: self.fold_section(self.btn_diff)),
+                    ('Show or hide Teammates', '<Alt>t', lambda: self.fold_section(self.btn_team)),
                     ('Keyboard shortcuts', '<Alt>h', self.help)]
         if os.path.isdir(f'{REPO}/.git'):
             commands.append(('Check for updates', '', lambda: self.check_updates(True)))
@@ -1500,10 +1670,6 @@ class Window(Adw.ApplicationWindow):
         header.pack_end(self.btn_update)
         self.btn_right = icon_button('sidebar-show-right-symbolic', 'Right pane  (Alt+→)', self.layout, toggle=True)
         header.pack_end(self.btn_right)
-        self.btn_team = icon_button('system-users-symbolic', 'Teammates  (Alt+T)', self.layout, toggle=True)
-        self.btn_diff = icon_button('document-edit-symbolic', 'Changes  (Alt+D)', self.layout, toggle=True)
-        header.pack_end(self.btn_team)
-        header.pack_end(self.btn_diff)
         self.syncing = False
         self.btn_term = icon_button('utilities-terminal-symbolic', 'Terminal  (Alt+J)',
                                     lambda: self.syncing or self.toggle_term(False), toggle=True)
@@ -1516,14 +1682,13 @@ class Window(Adw.ApplicationWindow):
                                       tooltip_text='Go to the next chat that needs you  (Alt+W)')
         self.btn_waiting.connect('clicked', lambda *_: self.next_waiting())
         header.pack_end(self.btn_waiting)
-        # in a narrow window these go first (the menu's Go to… still has what they do), then the PR (a row's ⋮ opens it too) and "need you"
-        spare = [go, self.btn_diff, self.btn_team]
-        for width, hidden in ((900, spare), (640, [*spare, slot, self.need_words])):
+        # in a narrow window Go to… goes first (it is in the menu too), then the PR (a row's ⋮ opens it too) and "need you"
+        for width, hidden in ((900, [go]), (640, [go, slot, self.need_words])):
             narrow = Adw.Breakpoint.new(Adw.BreakpointCondition.parse(f'max-width: {width}px'))
             for w in hidden:
                 narrow.add_setter(w, 'visible', False)
             self.add_breakpoint(narrow)
-        self.set_size_request(510, 315)  # with a breakpoint the window no longer takes its smallest size from what is in it
+        self.set_size_request(510, 345)  # with a breakpoint the window no longer takes its smallest size from what is in it
 
         # left: projects
         self.projects = Gtk.ListBox(css_classes=['navigation-sidebar'], activate_on_single_click=True)
@@ -1581,34 +1746,36 @@ class Window(Adw.ApplicationWindow):
                                     description='Pick one in Projects, or start a new one.', child=start)
         self.stack.add_child(self.empty)
 
-        # right: changes over teammates
-        self.diff_title = label('Changes', 'heading')
-        self.diff_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, margin_start=6, margin_end=6, margin_top=6)
-        diff_scroll = scrolled(self.diff_box)
-        self.diff = panel(self.diff_title, diff_scroll, lambda: self.btn_diff.set_active(False))
-        self.team_title = label('Teammates', 'heading')
+        # right: Changes over Teammates, each a head that folds its body
+        self.btn_diff, self.diff_sums = self.section('Changes', 'Changes  (Alt+D)', 'ccc-sub', 'success', 'error')
+        self.scopes = Gtk.Box(homogeneous=True, css_classes=['linked'], margin_start=10, margin_end=10, margin_bottom=6)
+        uncommitted, self.whole = (Gtk.ToggleButton(label=text, can_shrink=True) for text in ('Uncommitted', 'Whole branch'))
+        self.whole.set_group(uncommitted)
+        (self.whole if self.state.get('whole') else uncommitted).set_active(True)
+        self.whole.connect('toggled', lambda *_: self.pick_scope())
+        self.scopes.append(uncommitted)
+        self.scopes.append(self.whole)
+        self.diff_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, margin_start=6, margin_end=6)
+        self.diff_text = label('', 'ccc-sub', wrap=True, margin_start=6, margin_end=6, margin_top=6)
+        self.lost_notes = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.send = Gtk.Button(css_classes=['suggested-action'], margin_start=10, margin_end=10, margin_top=6, margin_bottom=10,
+                               can_shrink=True, visible=False)
+        self.send.connect('clicked', lambda *_: self.send_notes())
+        self.diff = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        for w in (self.scopes, scrolled(self.diff_box), self.send):
+            self.diff.append(w)
+        self.btn_team, (self.team_count,) = self.section('Teammates', 'Teammates  (Alt+T)', 'ccc-sub')
+        self.has_team = False
         self.team_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, margin_start=12, margin_end=12, margin_top=8)
         self.team_stack = Gtk.Stack(vexpand=True)
         self.team_stack.add_named(scrolled(self.team_list), 'list')
-        self.team = panel(self.team_title, self.team_stack, lambda: self.btn_team.set_active(False))
+        self.team = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.team.append(self.team_stack)
         self.right = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL, start_child=self.diff, end_child=self.team, wide_handle=True,
                                shrink_start_child=False, shrink_end_child=False, vexpand=True)
-        # with Changes and Teammates both hidden, the right pane shows their counts
-        stats = Gtk.ListBox(css_classes=['boxed-list'], selection_mode=Gtk.SelectionMode.NONE, valign=Gtk.Align.START,
-                            margin_start=12, margin_end=12, margin_top=12)
-        self.stat = {}
-        for key, title, button in (('diff', 'Changes', self.btn_diff), ('team', 'Teammates', self.btn_team)):
-            row = Adw.ActionRow(title=title, activatable=True, use_markup=False)
-            count = label('0', 'title-2')
-            row.add_suffix(count)
-            row.connect('activated', lambda *_, b=button: b.set_active(True))
-            stats.append(row)
-            self.stat[key] = (row, count)
-        self.overview = panel(label('Overview', 'heading'), stats, lambda: self.btn_right.set_active(False))
-        self.overview.set_vexpand(True)
         self.side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        self.side.append(self.overview)
-        self.side.append(self.right)
+        for w in (self.btn_diff, self.right, self.btn_team):
+            self.side.append(w)
 
         self.inner = Gtk.Paned(start_child=self.stack, end_child=self.side, resize_end_child=False, wide_handle=True,
                                shrink_start_child=False, shrink_end_child=False)
@@ -1639,8 +1806,6 @@ class Window(Adw.ApplicationWindow):
         self.btn_diff.set_active(shown.get('diff', True))
         self.btn_team.set_active(shown.get('team', True))
         self.btn_right.set_active(shown.get('right', True))
-        for button in (self.btn_diff, self.btn_team):  # opening a section opens the right pane too
-            button.connect('toggled', lambda b: b.get_active() and self.btn_right.set_active(True))
         self.layout()
         self.restore()
         GLib.timeout_add_seconds(2, self.tick)
@@ -1656,18 +1821,52 @@ class Window(Adw.ApplicationWindow):
         width = self.state.get('right', 440)
         if self.inner.props.max_position > width + 200:
             self.inner.disconnect_by_func(self.place_right)
-            self.inner.set_position(self.inner.props.max_position - width)
+            self.inner.set_position(self.inner.get_width() - width)  # the inverse of save()
             if 'split' not in self.state:
                 self.right.set_position(int(self.get_height() * 0.55))
 
     def layout(self):
         self.left.set_visible(self.btn_projects.get_active())
-        self.diff.set_visible(self.btn_diff.get_active())
-        self.team.set_visible(self.btn_team.get_active())
-        sections = self.btn_diff.get_active() or self.btn_team.get_active()
-        self.right.set_visible(sections)
-        self.overview.set_visible(not sections)
+        diff, team = self.btn_diff.get_active(), self.has_team and self.btn_team.get_active()
+        self.diff.set_visible(diff)
+        self.team.set_visible(team)
+        self.right.set_visible(diff or team)
+        # the head of Teammates is on top of its body; folded, it is at the bottom, so that Changes gets the room
+        self.btn_team.set_visible(self.has_team)
+        home = self.team if team else self.side
+        if self.btn_team.get_parent() is not home:
+            focused = self.btn_team.has_focus()
+            self.btn_team.get_parent().remove(self.btn_team)
+            home.prepend(self.btn_team) if team else home.append(self.btn_team)
+            if focused:
+                self.btn_team.grab_focus()
+        for button in (self.btn_diff, self.btn_team):
+            button.arrow.set_from_icon_name('pan-down-symbolic' if button.get_active() else 'pan-end-symbolic')
+        if self.btn_right.get_active() and not self.side.get_visible():
+            self.side.set_visible(True)
+            self.tick()  # the diff isn't kept up to date while it is hidden
         self.side.set_visible(self.btn_right.get_active())
+
+    def section(self, title, tip, *styles):
+        """The head of a part of the right pane, and the labels on its right."""
+        line = Gtk.Box(spacing=8)
+        button = Gtk.ToggleButton(child=line, tooltip_text=tip, css_classes=['flat', 'ccc-section'])
+        button.arrow = Gtk.Image()
+        line.append(button.arrow)
+        line.append(label(title, 'heading', hexpand=True, ellipsize=Pango.EllipsizeMode.END))
+        sums = [label('', style) for style in styles]
+        for w in sums:
+            line.append(w)
+        button.connect('toggled', lambda *_: self.layout())
+        return button, sums
+
+    def fold_section(self, button):
+        """Open or fold a part of the right pane; with the pane hidden, show it with that part open."""
+        if button is self.btn_team and not self.has_team:
+            self.toast('This chat has no teammates')
+            return
+        button.set_active(not self.side.get_visible() or not button.get_active())
+        self.btn_right.set_active(True)
 
     def junction(self, x, y):
         """Where a vertical and a horizontal divider meet near (x, y): their two (paned, handle) pairs, else None."""
@@ -2047,7 +2246,7 @@ class Window(Adw.ApplicationWindow):
 
         def done(name):
             if name:
-                page.chat.feed_child(f'/rename {name}\r'.encode())
+                self.say(s, f'/rename {name}', lambda error, _: error and self.toast(f'Not renamed: {error}'), draft_ok=False)
             if page is self.stack.get_visible_child():
                 page.chat.grab_focus()
         self.ask('Rename chat', 'Rename', 'Name', done, text=s.get('name') or '')
@@ -2161,7 +2360,7 @@ class Window(Adw.ApplicationWindow):
         threading.Thread(target=work, daemon=True).start()
 
     def toast(self, text):
-        self.toasts.add_toast(Adw.Toast(title=text, timeout=3))
+        self.toasts.add_toast(Adw.Toast(title=text, timeout=3, use_markup=False))
 
     # ----- refresh -----
 
@@ -2170,13 +2369,13 @@ class Window(Adw.ApplicationWindow):
             self.again = True
         else:
             self.busy = True
-            threading.Thread(target=self.work, args=(self.current_slot(), self.act and self.act['pid']), daemon=True).start()
+            threading.Thread(target=self.work, args=(self.current_slot(), self.act and self.act['pid'], self.side.get_visible(),
+                                                    self.whole.get_active()), daemon=True).start()
         return True
 
-    def work(self, slot, pid):
+    def work(self, slot, pid, shown, whole):
         repos = load()
         act = chat_in(repos, slot, pid)
-        files = git_diff(act['cwd']) if act else []
         view = None
         if act and subprocess.run(['tmux', '-L', f"claude-swarm-{act['pid']}", 'has-session'],
                                   capture_output=True).returncode == 0:
@@ -2191,9 +2390,13 @@ class Window(Adw.ApplicationWindow):
                   for root, ss in repos}
         for root in next_counts(wanted, _counts, time.time()):
             _counts[root] = (time.time(), wanted[root][0], count_changes(root))
-        GLib.idle_add(self.apply, slot, repos, act, files, view, trees, branches, prs)
+        changes = None
+        if act and shown:
+            commit, base = branch_base(act['cwd'], prs.get(repo_root(act['cwd'])))
+            changes = git_diff(act['cwd'], commit if whole and commit else 'HEAD'), commit, base
+        GLib.idle_add(self.apply, slot, repos, act, changes, view, trees, branches, prs)
 
-    def apply(self, slot, repos, act, files, view, trees, branches, prs):
+    def apply(self, slot, repos, act, changes, view, trees, branches, prs):
         self.busy = False
         self.trees, self.branches, self.prs = trees, branches, prs
         self.finished = {path for path, pr in prs.items() if pr and pr['state'] == 'MERGED'}
@@ -2208,9 +2411,9 @@ class Window(Adw.ApplicationWindow):
             self.notify_waiting()
             self.act = act
             self.draw_title()
-            self.draw_diff(files)
+            self.changes = changes
+            self.draw_diff()
             self.draw_team(view)
-            self.draw_stats(files)
             self.draw_projects()
         if self.again:
             self.again = False
@@ -2515,50 +2718,226 @@ class Window(Adw.ApplicationWindow):
         show()
         return box
 
-    def draw_diff(self, files):
-        sig = [(f['path'], f['status'], f['lines']) for f in files]
+    def pick_scope(self):
+        self.state['whole'] = self.whole.get_active()
+        self.tick()
+
+    def draw_diff(self):
+        """Changes, as work() last found it. A file that didn't change keeps its widgets."""
+        files, commit, base = self.changes or ([], None, '')
+        sid = self.act and self.act['sessionId']
+        notes = self.notes()
+        sig = sid, self.changes, self.whole.get_active(), [(dict(n), n is self.editing) for n in notes]
         if sig == self.diff_sig:
             return
         self.diff_sig = sig
-        self.diff_title.set_label(f'Changes · {len(files)}' if files else 'Changes')
-        while child := self.diff_box.get_first_child():
-            self.diff_box.remove(child)
-        if not files:
-            self.diff_box.append(label('Clean working tree' if self.act else 'No chat open', 'dim-label', margin_start=6))
+        # new text views find their height over a few frames; until then the list is too short to stay where it is
+        adj = self.diff_box.get_ancestor(Gtk.ScrolledWindow).get_vadjustment()
+        value = adj.get_value() if sid == self.diff_of else 0
+        self.diff_of = sid
+        focus = self.entry and self.entry.get_focus_child() and self.entry.get_position()
+        handler = adj.connect('changed', lambda *_: adj.set_value(value))
+        GLib.timeout_add(300, lambda: adj.disconnect(handler))
+        adds, dels = sum(f['adds'] for f in files), sum(f['dels'] for f in files)
+        for w, text in zip(self.diff_sums, (f"{len(files)} file{'s' if len(files) > 1 else ''}", f'+{adds}', f'−{dels}')):
+            w.set_label(text if files else '')
+        self.scopes.set_sensitive(bool(self.changes))
+        self.whole.set_sensitive(bool(commit))
+        self.whole.set_tooltip_text(f'All changes since {base}, committed or not' if commit else base)
+        whole = commit and self.whole.get_active()
+        self.diff_text.set_label(
+            f'{len(files) - MAX_FILES:,} more files aren’t shown' if len(files) > MAX_FILES else '' if files else
+            'No chat open' if not self.act else '' if not self.changes else
+            f'No changes since {base}' if whole else
+            'Nothing uncommitted.' + (' Switch to the whole branch to see its commits.' if commit else ''))
+        self.diff_text.set_visible(bool(self.diff_text.get_label()))
+        files, last = files[:MAX_FILES], None
+        for path in self.files.keys() - {f['path'] for f in files}:
+            self.diff_box.remove(self.files.pop(path))
         for f in files:
-            row = Gtk.Box(spacing=8)
-            color = 'success' if f['status'] in ('U', 'A') else 'error' if f['status'] == 'D' else 'warning'
-            row.append(label(f['status'] or 'M', color, 'monospace'))
-            row.append(label(f['path'], hexpand=True, ellipsize=Pango.EllipsizeMode.START, tooltip_text=f['path']))
-            row.append(label(f"+{f['adds']}", 'success', 'monospace'))
-            row.append(label(f"−{f['dels']}", 'error', 'monospace'))
-            exp = Gtk.Expander(label_widget=row, expanded=f['path'] in self.open_files)
-            if exp.get_expanded():
-                exp.set_child(diff_view(f['lines']))
+            row = self.files.get(f['path']) or self.file_row(f['path'])
+            if row.get_prev_sibling() is not last or not row.get_parent():
+                (self.diff_box.reorder_child_after if row.get_parent() else self.diff_box.insert_child_after)(row, last)
+            last = row
+            mine = [n for n in notes if n['file'] == f['path']]
+            sig = sid, f, [(dict(n), n is self.editing) for n in mine]
+            if sig != row.sig:
+                row.sig, row.f, row.mine = sig, f, mine
+                self.fill_file(row)
+        for w in (self.diff_text, self.lost_notes):
+            if w.get_parent():
+                self.diff_box.remove(w)
+            self.diff_box.append(w)
+        while child := self.lost_notes.get_first_child():
+            self.lost_notes.remove(child)
+        for n in notes if self.changes else ():
+            if n['file'] not in self.files:
+                self.lost_notes.append(label(f"{n['file']}, {quoted(n['line'])}", 'caption', 'ccc-sub', wrap=True,
+                                             wrap_mode=Pango.WrapMode.WORD_CHAR, margin_top=8))
+                self.lost_notes.append(self.note_card(n))
+        if focus is not None and focus is not False and self.entry:
+            self.entry.grab_focus()
+            self.entry.set_position(focus)
+        count = len(self.state.get('notes', {}).get(sid, []))
+        self.send.set_visible(bool(count))
+        self.send.set_label(f"Send {count} note{'s' if count > 1 else ''} to Claude")
 
-            def toggled(exp, _, f=f):
-                if exp.get_expanded():
-                    self.open_files.add(f['path'])
-                    if not exp.get_child():
-                        exp.set_child(diff_view(f['lines']))
-                else:
-                    self.open_files.discard(f['path'])
-            exp.connect('notify::expanded', toggled)
-            self.diff_box.append(exp)
+    def file_row(self, path):
+        head = Gtk.Box(spacing=8, tooltip_text=f'{path}\nClick a line of its diff to write a note for Claude')
+        row = Gtk.Expander(label_widget=head, expanded=path in self.open_files, css_classes=['ccc-file'])
+        row.sig = row.view = None
+        name = label(os.path.basename(path), 'heading', ellipsize=Pango.EllipsizeMode.MIDDLE)
+        folder = label(os.path.dirname(path), 'ccc-sub', hexpand=True, ellipsize=Pango.EllipsizeMode.START)
+        row.parts = label('', 'heading'), name, folder, label('', 'caption', 'ccc-blue'), label('', 'success'), label('', 'error')
+        for w in row.parts:
+            head.append(w)
 
-    def draw_stats(self, files):
-        team = self.act['team'] if self.act else []
-        row, count = self.stat['diff']
-        count.set_label(str(len(files)))
-        row.set_subtitle(f"+{sum(f['adds'] for f in files)}  −{sum(f['dels'] for f in files)}" if files else 'clean')
-        row, count = self.stat['team']
-        count.set_label(str(len(team)))
-        row.set_subtitle(', '.join(m.get('name', '?') for m in team) or 'none')
+        def toggled(*_):
+            (self.open_files.add if row.get_expanded() else self.open_files.discard)(path)
+            self.fill_file(row)
+        row.connect('notify::expanded', toggled)
+        self.files[path] = row
+        return row
+
+    def fill_file(self, row):
+        f = row.f
+        letter, _, _, count, adds, dels = row.parts
+        letter.set_label(f['status'])
+        letter.set_css_classes(['heading', 'success' if f['status'] in ('U', 'A') else 'error' if f['status'] == 'D' else 'warning'])
+        adds.set_label(f"+{f['adds']}")
+        dels.set_label(f"−{f['dels']}")
+        count.set_visible(bool(row.mine) and not row.get_expanded())
+        count.set_label(f"{len(row.mine)} note{'s' if len(row.mine) > 1 else ''}")
+        if not row.get_expanded():
+            row.view = None
+            row.set_child(None)
+            return
+        # a new view takes over the cursor's line, and the focus
+        old, was = row.view, None
+        if old:
+            was = old.at[old.get_buffer().get_iter_at_mark(old.get_buffer().get_insert()).get_line()]
+        focused = old and (old.has_focus() or old.get_focus_child())
+        cards = {}
+        for n in row.mine:
+            card = self.note_card(n)
+            at = place_note(n, f['lines'])
+            if at is None:  # its line changed: under the file, with the line it was on
+                box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+                box.append(label(quoted(n['line']), 'caption', wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR))
+                box.append(card)
+                card = box
+            card.set_size_request(max(200, self.side.get_width() - 60), -1)
+            cards.setdefault(at, []).append(card)
+        scroller = diff_view(f, cards, lambda at: self.pick_line(row, at))
+        row.view = scroller.get_child()
+        row.set_child(scroller)
+        if was in row.view.at and was is not None:
+            row.view.get_buffer().place_cursor(row.view.get_buffer().get_iter_at_line(row.view.at.index(was))[1])
+        if focused:
+            row.view.grab_focus()
+
+    def notes(self):
+        """The notes of the open chat, with the one being written."""
+        sid = self.act and self.act['sessionId']
+        notes = self.state.get('notes', {}).get(sid, [])
+        new = self.editing and self.editing['sid'] == sid and not any(n is self.editing for n in notes)
+        return [*notes, self.editing] if new else notes
+
+    def pick_line(self, row, at):
+        self.finish_note(redraw=False)
+        lines = row.f['lines']
+        note = next((n for n in self.notes() if n['file'] == row.f['path'] and place_note(n, lines) == at), None)
+        self.edit_note(note or {'sid': self.act['sessionId'], 'file': row.f['path'], 'line': lines[at], 'at': at, 'text': ''})
+
+    def edit_note(self, note):
+        self.finish_note(redraw=False)
+        self.editing, self.draft = note, note['text']
+        self.draw_diff()
+        self.entry.grab_focus()
+        self.entry.set_position(-1)
+
+    def finish_note(self, keep=True, redraw=True):
+        """Close the field a note is written in. keep: save what it says; an empty note is removed."""
+        note, text, self.editing, self.entry = self.editing, self.draft.strip(), None, None
+        if note and keep:
+            self.set_note(note, text)
+        if redraw:
+            self.draw_diff()
+
+    def set_note(self, note, text):
+        notes = self.state.setdefault('notes', {}).setdefault(note['sid'], [])
+        notes[:] = [n for n in notes if n is not note or text]
+        note['text'] = text
+        if text and not any(n is note for n in notes):
+            notes.append(note)
+        if not notes:
+            del self.state['notes'][note['sid']]
+        self.write_state()
+
+    def note_card(self, note):
+        if note is self.editing:
+            return self.note_editor(note)
+        card = Gtk.Box(css_classes=['ccc-note'])
+        text = Gtk.Button(child=label(note['text'], wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR), hexpand=True, tooltip_text='Edit this note',
+                          css_classes=['flat'])
+        text.connect('clicked', lambda *_: self.edit_note(note))
+        card.append(text)
+        remove = Gtk.Button(icon_name='window-close-symbolic', tooltip_text='Remove this note', css_classes=['flat'], valign=Gtk.Align.START)
+        remove.connect('clicked', lambda *_: (self.set_note(note, ''), self.draw_diff()))
+        card.append(remove)
+        return card
+
+    def note_editor(self, note):
+        box = Gtk.Box(spacing=6, css_classes=['ccc-noting'])
+        self.entry = entry = Gtk.Entry(text=self.draft, placeholder_text='Note for Claude', hexpand=True)
+        entry.connect('changed', lambda _: setattr(self, 'draft', entry.get_text()))
+        entry.connect('activate', lambda *_: self.finish_note())
+        cancel = Gtk.ShortcutController()
+        cancel.add_shortcut(shortcut('Escape', lambda: self.finish_note(keep=False)))
+        entry.add_controller(cancel)
+        box.append(entry)
+        add = Gtk.Button(label='Save' if note['text'] else 'Add')
+        add.connect('clicked', lambda *_: self.finish_note())
+        box.append(add)
+        return box
+
+    def say(self, s, text, done, **kw):
+        """say() off the main thread; done(error, draft) runs on it."""
+        threading.Thread(target=lambda: GLib.idle_add(lambda result: done(*result) and None, say(s, text, **kw)), daemon=True).start()
+
+    def send_notes(self):
+        self.finish_note()
+        s = self.act
+        sid = s['sessionId']
+        sent = [(note, note['text']) for note in self.state.get('notes', {}).get(sid, [])]
+        what = f"{len(sent)} note{'s' if len(sent) > 1 else ''}"
+
+        def done(error, draft):
+            self.send.set_sensitive(True)
+            if error:
+                self.toast(f'Notes kept: {error}')
+                return
+            for note, _ in sent:
+                self.set_note(note, '')
+            self.draw_diff()
+            if not draft:
+                self.toast(f'Sent {what} to {name_of(s)}')
+                return
+            toast = Adw.Toast(title=f'Not sent: {name_of(s)} has a draft. {what} added to it, press Enter there', timeout=15,
+                              button_label='Keep the notes', use_markup=False)
+            toast.connect('button-clicked', lambda *_: ([self.set_note(note, text) for note, text in sent], self.draw_diff()))
+            self.toasts.add_toast(toast)
+        if sent:
+            self.send.set_sensitive(False)
+            self.say(s, notes_message([note for note, _ in sent]), done)
 
     def draw_team(self, view):
         act = self.act
         team = act['team'] if act else []
-        self.team_title.set_label(f'Teammates · {len(team)}' if team else 'Teammates')
+        self.team_count.set_label(str(len(team)) if team else '')
+        if self.has_team != bool(team or view):
+            self.has_team = bool(team or view)
+            self.layout()
         if view:
             if self.viewer_key != view:
                 self.drop_viewer()
@@ -2583,12 +2962,10 @@ class Window(Adw.ApplicationWindow):
         self.team_sig = sig
         while child := self.team_list.get_first_child():
             self.team_list.remove(child)
-        if not team:
-            self.team_list.append(label('No teammates', 'dim-label'))
         for name, kind, backend in sig:
             row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
             row.append(label(name or '?'))
-            row.append(label(' · '.join(filter(None, (kind, backend))), 'dim-label', 'caption'))
+            row.append(label(' · '.join(filter(None, (kind, backend))), 'ccc-sub', 'caption'))
             self.team_list.append(row)
         self.team_stack.set_visible_child_name('list')
 
@@ -2657,6 +3034,14 @@ class App(Adw.Application):
             .ccc-message textview, .ccc-message text { background: transparent; }
             .ccc-pills flowboxchild { padding: 0; }
             .ccc-goto { padding: 0 8px; min-height: 38px; }
+            .ccc-section { border-radius: 0; border-top: 1px solid alpha(currentColor, 0.12); padding: 0 14px 0 10px; min-height: 40px; }
+            .ccc-section:checked { background: none; }
+            .ccc-section:hover { background: alpha(currentColor, 0.07); }
+            .ccc-diff, .ccc-diff text { background: #1d1d20; color: #dededf; }  /* dark in both themes, like the terminals */
+            .ccc-file title { min-height: 30px; }
+            .ccc-note { background: #99c1f1; color: #10233a; border-radius: 7px; }
+            .ccc-note button { color: inherit; font-weight: normal; padding: 4px 8px; min-height: 22px; min-width: 0; }
+            .ccc-noting entry, .ccc-noting button { color: #f6f5f4; background: #36363a; }
             /* a chat's status; never the theme accent, which can be orange */
             .ccc-lamp { min-width: 12px; min-height: 12px; border-radius: 99px; }
             .ccc-lamp.none { background: none; }

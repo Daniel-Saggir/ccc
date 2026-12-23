@@ -57,8 +57,12 @@ Open CCC from the app grid, or run `ccc-app`.
     or *Clean up…* to delete them all.
   - *Clean up…* and *Delete worktree…* (in ⋮) ask first, then close the worktree's chats, skip a worktree with
     uncommitted files, and can delete the branch too.
-- **Changes:** the chat's `git diff`, file by file.
-- **Teammates:** a chat's agent team, live in tmux panes.
+- **Changes:** the chat's changed files and their diffs, *Uncommitted* or for the *Whole branch* (since it left its
+  pull request's base, else origin's default branch; CCC doesn't fetch).
+- **Notes:** click a line of a diff, or press Enter on it, and write what Claude should do there. *Send notes to
+  Claude* types them all into the chat as one message. CCC doesn't type while the chat waits for an answer; if the
+  chat holds text you haven't sent, the notes are added to it and you press Enter. Unsent notes are kept.
+- **Teammates:** a chat's agent team, live in tmux panes, under the changes. Only shown when it has one.
 - **Plan:** Alt+P shows the chat's plan file.
 - **Notifications:** a desktop notification when a chat starts waiting for you while CCC
   is in the background; clicking it opens the chat.
@@ -95,7 +99,7 @@ A chat that leads an agent team shows its teammates live on the right, next to t
 | Ctrl+Shift+F | find in the terminal |
 | Ctrl+= / − / 0 | bigger / smaller / normal text |
 | Alt+← / Alt+→ | show / hide the left / right pane |
-| Alt+D / Alt+T | show / hide Changes / Teammates |
+| Alt+D / Alt+T | open / fold Changes / Teammates |
 | Alt+P | the chat's plan |
 | Ctrl+Shift+C / V | copy / paste |
 | Shift+drag | select text in a terminal |
