@@ -1221,6 +1221,12 @@ class Window(Adw.ApplicationWindow):
                          default_height=self.state.get('height', 900))
         if self.state.get('maximized'):
             self.maximize()
+        style = Adw.StyleManager.get_default()
+
+        def theme(*_):  # GTK's CSS can only tell dark from light since 4.20
+            (self.remove_css_class if style.get_dark() else self.add_css_class)('ccc-light')
+        style.connect('notify::dark', theme)
+        theme()
         self.pages, self.repos, self.act = {}, [], None
         self.diff_sig = self.team_sig = self.viewer_key = None
         self.viewer, self.open_files, self.busy, self.again = None, set(), False, False
@@ -2406,6 +2412,7 @@ class App(Adw.Application):
             /* a chat's status; never the theme accent, which can be orange */
             .ccc-lamp { min-width: 12px; min-height: 12px; border-radius: 99px; }
             .ccc-lamp.waiting { background: mix(#f5c211, @window_fg_color, 0.3); }
+            .ccc-light .ccc-lamp.waiting { background: #946f00; }  /* 3:1 on its row, also a selected one */
             .ccc-lamp.unread { background: mix(#3584e4, @window_fg_color, 0.2); }
             .ccc-lamp.busy { min-width: 6px; min-height: 6px; border: 3px solid mix(#3584e4, @window_fg_color, 0.2); }
             .ccc-lamp.idle, .ccc-lamp.bg, .ccc-lamp.away { min-width: 8px; min-height: 8px;
