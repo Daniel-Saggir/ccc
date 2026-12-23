@@ -230,8 +230,24 @@ def quoted(line):
     return ('removed line ' if line.startswith('-') else '') + f'"{text[:200]}{"…" if len(text) > 200 else ""}"'
 
 
-def notes_message(notes):
-    return 'Review notes:\n' + '\n'.join(f"  {n['file']}, {quoted(n['line'])}\n    {n['text']}" for n in notes)
+def line_number(lines, at):
+    """The number in the file of a line of its diff; for a removed line, the one it had. An untracked file has no hunks."""
+    head = next((i for i in range(at, -1, -1) if lines[i].startswith('@@')), -1)
+    m = re.match(r'@@ -(\d+)(?:,\d+)? \+(\d+)', lines[head]) if head >= 0 else None
+    old, new = map(int, m.groups()) if m else (1, 1)
+    removed = lines[at].startswith('-')
+    other = ('+' if removed else '-', '\\')
+    return (old if removed else new) + sum(1 for line in lines[head + 1:at] if not line.startswith(other))
+
+
+def notes_message(notes, files):
+    """files: the diff the notes are on, for the line numbers; a line that is gone has none."""
+    lines, parts = {f['path']: f['lines'] for f in files}, ['Review notes:']
+    for n in notes:
+        at = place_note(n, lines.get(n['file'], []))
+        number = '' if at is None else f":{line_number(lines[n['file']], at)}"
+        parts.append(f"  {n['file']}{number}, {quoted(n['line'])}\n    {n['text']}")
+    return '\n'.join(parts)
 
 
 def clean(text):
@@ -900,7 +916,7 @@ def diff_view(f, cards, pick):
 
     def choose(row):
         at = view.at[row]
-        if at is not None and not f['lines'][at].startswith('@@'):
+        if at is not None and not f['lines'][at].startswith(('@@', '\\')):
             pick(at)
 
     def clicked(gesture, n, x, y):
@@ -2917,7 +2933,8 @@ class Window(Adw.ApplicationWindow):
             if error:
                 self.toast(f'Notes kept: {error}')
                 return
-            for note, _ in sent:
+            gone = [(note, text) for note, text in sent if note['text'] == text]  # one edited meanwhile stays
+            for note, _ in gone:
                 self.set_note(note, '')
             self.draw_diff()
             if not draft:
@@ -2925,11 +2942,11 @@ class Window(Adw.ApplicationWindow):
                 return
             toast = Adw.Toast(title=f'Not sent: {name_of(s)} has a draft. {what} added to it, press Enter there', timeout=15,
                               button_label='Keep the notes', use_markup=False)
-            toast.connect('button-clicked', lambda *_: ([self.set_note(note, text) for note, text in sent], self.draw_diff()))
+            toast.connect('button-clicked', lambda *_: ([self.set_note(note, text) for note, text in gone], self.draw_diff()))
             self.toasts.add_toast(toast)
         if sent:
             self.send.set_sensitive(False)
-            self.say(s, notes_message([note for note, _ in sent]), done)
+            self.say(s, notes_message([note for note, _ in sent], self.changes[0] if self.changes else []), done)
 
     def draw_team(self, view):
         act = self.act
