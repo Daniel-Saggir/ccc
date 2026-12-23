@@ -1920,10 +1920,10 @@ class Window(Adw.ApplicationWindow):
 
         # the board: a list of cards for each status
         self.cards, self.card_order, self.outputs, self.lists, self.heads = {}, None, {}, {}, {}
-        for group, style, empty in (('waiting', 'ccc-amber', 'No chat needs you'), ('busy', 'ccc-blue', 'No chat is working'),
+        for group, colour, empty in (('waiting', 'ccc-amber', 'No chat needs you'), ('busy', 'ccc-blue', 'No chat is working'),
                                     ('idle', '', 'No chat is idle')):
             column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-            self.heads[group] = label('', 'heading', style, margin_start=4)
+            self.heads[group] = label('', 'heading', colour, margin_start=4)
             cards = self.lists[group] = Gtk.ListBox(css_classes=['ccc-board'], selection_mode=Gtk.SelectionMode.NONE)
             cards.set_placeholder(label(empty, 'ccc-sub', margin_start=4))
             cards.set_sort_func(lambda a, b: a.pos - b.pos)
