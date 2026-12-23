@@ -255,15 +255,19 @@ def clean(text):
     return re.sub(r'[\x00-\x09\x0b-\x1f\x7f-\x9f]', '', text.expandtabs(4))
 
 
-DIM = re.compile(r'\x1b\[(?:\d+;)*2m.*?(?=\x1b\[(?:0|22)?m|$)')
+DIM = re.compile(r'\x1b\[(?:0;)?2m.*?(?=\x1b\[(?:0|22)?m|$)')  # not 38;5;2m, a colour
+
+
+def input_box(screen):
+    """The lines in a chat's input box, from `tmux capture-pane -e`, without the grey suggestion. [] = no box found."""
+    lines = [re.sub(r'\x1b\[[\d;:]*m', '', DIM.sub('', line)).replace('\xa0', ' ').rstrip() for line in screen.splitlines()]
+    rules = [i for i, line in enumerate(lines) if line.startswith('─')]
+    return lines[rules[-2] + 1:rules[-1]] if len(rules) > 1 else []
 
 
 def has_draft(screen):
-    """Whether a chat's input box holds unsent text, from `tmux capture-pane -e`. Not sure = yes."""
-    lines = [re.sub(r'\x1b\[[\d;:]*m', '', DIM.sub('', line)).replace('\xa0', ' ').rstrip() for line in screen.splitlines()]
-    rules = [i for i, line in enumerate(lines) if line.startswith('─')]
-    box = lines[rules[-2] + 1:rules[-1]] if len(rules) > 1 else []
-    return box != ['❯']
+    """Whether a chat's input box holds unsent text. Not sure = yes."""
+    return input_box(screen) != ['❯']
 
 
 def cannot_type(s):
@@ -292,7 +296,10 @@ def say(s, text, draft_ok=True):
     pane, error = cannot_type(s)
     if error:
         return error, False
-    draft = has_draft(tmux('capture-pane', '-p', '-e', '-t', pane))
+    screen = tmux('capture-pane', '-p', '-e', '-t', pane)
+    if ''.join(input_box(screen)).startswith('!'):
+        return 'its input box is in shell mode (!), which would run the text', False
+    draft = has_draft(screen)
     if draft and not draft_ok:
         return 'its input box isn’t empty', False
     buffer = f'ccc-{uuid.uuid4().hex}'
