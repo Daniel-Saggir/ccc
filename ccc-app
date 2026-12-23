@@ -3346,7 +3346,9 @@ class Window(Adw.ApplicationWindow):
                 tmux(*server, 'kill-session', '-t', '=' + name)  # one left over from an earlier view
                 argv = (['tmux', *server, 'new-session', '-t', 'claude-swarm', '-s', name, ';', *own]
                         if kind == 'swarm' else
-                        ['tmux', 'new-session', '-t', f'={key}', '-s', name, ';', *own, ';', 'select-window', '-t', 'team'])
+                        # attached on the team window: on the chat's it would give that one its own small size
+                        ['tmux', 'new-session', '-d', '-t', f'={key}', '-s', name, ';', 'select-window', '-t', f'={name}:team', ';',
+                         'attach-session', '-t', f'={name}', ';', *own])
                 self.viewer = terminal(argv, act['cwd'], lambda *_: self.drop_viewer(), font='Monospace 9')
                 self.viewer_key = view
                 self.team_stack.add_named(self.viewer, 'viewer')
