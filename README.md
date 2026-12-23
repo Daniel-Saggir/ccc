@@ -2,14 +2,14 @@
 
 A desktop app (GTK 4 / libadwaita) for running several Claude Code chats side by side:
 projects on the left, the chat (with terminal tabs under it) in the middle, the chat's
-changes and teammates on the right.
+changes and teammates on the right. A board shows all chats at once.
 
 Every chat runs in its own tmux session (`ccc-app-*`), so closing the window leaves the
 chats running and the next launch shows them again.
 CCC starts at login. After a reboot (tmux gone), it resumes each chat with `claude --resume`
 in its folder, with its terminal tabs.
 
-![CCC: Projects with a repo and its worktrees, a chat, and the chat's changes](images/main.png)
+![CCC: Projects with the chats that need you on top, a chat with a terminal under it, and its changes with a note on a line](images/main.png)
 
 ## Install
 
@@ -54,7 +54,7 @@ Open CCC from the app grid, or run `ccc-app`.
 - **Worktrees:**
   - *New worktree* in the New chat window (the folder icon on a repo opens it that way) creates
     `.claude/worktrees/<name>` on branch `<name>` (the existing branch, else a new one
-    from `origin/master`). Before Claude starts, it links in what git ignores in the main
+    from origin's default branch, as of the last fetch). Before Claude starts, it links in what git ignores in the main
     checkout (`.claude/`, `CLAUDE.md` files, config overrides, `.env`, `node_modules`),
     so the chat starts with your settings and the services can run.
   - A repo's merged worktrees without a chat fold into one row, *N merged worktrees*: click it to see them,
@@ -65,8 +65,9 @@ Open CCC from the app grid, or run `ccc-app`.
 - **Changes:** the chat's changed files and their diffs, *Uncommitted* or for the *Whole branch* (since it left its
   pull request's base, else origin's default branch; CCC doesn't fetch).
 - **Notes:** click a line of a diff, or press Enter on it, and write what Claude should do there. *Send notes to
-  Claude* types them all into the chat as one message. CCC doesn't type while the chat waits for an answer; if the
-  chat holds text you haven't sent, the notes are added to it and you press Enter. Unsent notes are kept.
+  Claude* types them all into the chat as one message. CCC doesn't type while the chat waits for an answer, shows a
+  menu or is in `!` shell mode; if the chat holds text you haven't sent, the notes are added to it and you press
+  Enter. Unsent notes are kept.
 - **Teammates:** a chat's agent team, live in tmux panes, under the changes. Only shown when it has one.
 - **Plan:** Alt+P shows the chat's plan file.
 - **Notifications:** a desktop notification when a chat starts waiting for you while CCC
@@ -74,17 +75,23 @@ Open CCC from the app grid, or run `ccc-app`.
 - **`ccc-term`:** lets a chat read and type into its own terminal tabs (the
   `ccc-terminal` skill tells Claude how).
 
-### New worktree
+### Board
 
-*New worktree* asks for a name, then creates the worktree and opens a chat in it.
+What waits for you, what is working and what is idle. Simple questions can be answered on the card.
 
-![The new-worktree dialog](images/new-worktree.png)
+![The board: three columns of chats, with answer buttons on the ones that wait](images/board.png)
+
+### New chat
+
+With *New worktree*, the name is also the branch, and the chat starts in its own copy of the repo.
+
+![The New chat window, set to a new worktree](images/new-worktree.png)
 
 ### Teammates
 
 A chat that leads an agent team shows its teammates live on the right, next to the files they changed.
 
-![A lead chat with two teammates working in the Teammates pane](images/teammates.png)
+![A lead chat with two teammates in the Teammates pane](images/teammates.png)
 
 ## Keyboard shortcuts
 
@@ -95,6 +102,7 @@ A chat that leads an agent team shows its teammates live on the right, next to t
 | Alt+W | next chat that needs you |
 | Alt+K | go to a chat or action |
 | Alt+N | new chat (Ctrl+Enter in its window: start) |
+| Shift+Enter / Alt+Enter | a new line in the message to Claude |
 | Alt+O | resume a past chat |
 | Alt+X | close the chat |
 | Alt+R | rename the chat |
@@ -107,6 +115,7 @@ A chat that leads an agent team shows its teammates live on the right, next to t
 | Alt+← / Alt+→ | show / hide the left / right pane |
 | Alt+D / Alt+T | open / fold Changes / Teammates |
 | Alt+P | the chat's plan |
+| Alt+H | these shortcuts |
 | Ctrl+Shift+C / V | copy / paste |
 | Shift+drag | select text in a terminal |
 
@@ -120,6 +129,7 @@ A chat that leads an agent team shows its teammates live on the right, next to t
 | `skills/coordinator` | Claude Code skill: lead a team of agents (`/coordinator`) |
 | `icon/` | app icon |
 | `install.sh` | installer |
+| `test_ccc.py` | tests of `ccc-app`'s logic (`python3 test_ccc.py`) |
 
 Settings: `CCC_CLAUDE` (the command a chat runs, default
 `claude --dangerously-skip-permissions`) and `CCC_PREFIX` (tmux session prefix, default
