@@ -3,6 +3,7 @@
 import importlib.machinery
 import importlib.util
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -338,6 +339,47 @@ def test_last_output():
     assert ccc.last_output('✽ Galloping…\n  ⎿  Tip: Run /doctor\n\n' + box, False) == '✽ Galloping…'
     assert ccc.last_output(asks(*COMMAND, *YES_NO), True).startswith('Bash command\nList the files\nls -a')
     assert ccc.last_output('', False) == ccc.last_output('', True) == ''
+
+
+def test_go_to():
+    chats = [('Fix login', 'Working · shop', 'busy', 1), ('invoice', 'Needs you · blog', 'waiting', 2)]
+    commands = [('New chat…', 'Alt+N', 3), ('Show the plan', '', 4)]
+    def found(text):
+        return [item[3] for item in ccc.go_to(text, chats, commands)]
+    assert found('') == found('  ') == [1, 2, 3, 4]                         # chats first, all in their order
+    assert found('LOGIN') == found('shop work') == found('work login') == [1]  # every word, in any order, in name or detail
+    assert found('needs') == [2]
+    assert found('alt+n') == [3]
+    assert found('zzz') == found('login blog') == []
+    assert ccc.go_to('plan', chats, commands) == [('Show the plan', '', 'none', 4)]
+
+
+def test_can_open():
+    assert ccc.can_open(chat())
+    assert ccc.can_open(chat(slot=None))                                    # in another tmux session: can be moved here
+    assert ccc.can_open(chat(slot=None, pane=None, kind='bg'))
+    assert not ccc.can_open(chat(slot=None, pane=None))                     # in a plain terminal
+
+
+def test_claude_args():
+    messages = ("it's", '"x"', '$HOME `id` $(id)', 'a; b;', ';', '-x', '--', 'one\ntwo\n', '\ttab', 'end\\', '/clear', '*', '~', '👍', '  x  ')
+    for text in messages:
+        assert shlex.split(ccc.claude_args('n', text)) == ['--name', 'n', '--', text]
+        assert not ccc.claude_args('n', text).endswith(';')                 # tmux would take it as its own
+        shown = subprocess.run(['sh', '-c', f'printf "%s\\0" {ccc.claude_args(text, text)}'], capture_output=True, text=True, cwd='/').stdout
+        assert shown.split('\0')[:-1] == ['--name', text, '--', text]
+    assert ccc.claude_args() == ccc.claude_args('', ' \n\t') == ''
+    assert ccc.claude_args('a b') == "--name 'a b'"
+    assert ccc.claude_args(message='hi') == '-- hi'
+
+
+def test_bytes_over():
+    assert ccc.bytes_over('/x', 'claude') == 0
+    room = 16364 - sum(len(os.fsencode(arg)) + 1 for arg in ccc.slot_args(ccc.PREFIX + 'xxxxxx', '/x', ''))
+    assert ccc.bytes_over('/x', 'x' * room) == 0 and ccc.bytes_over('/x', 'x' * (room + 1)) == 1  # tried with tmux 3.6: this is its limit
+    over = ccc.bytes_over('/x', 'x' * 20000)
+    assert ccc.bytes_over('/xyz', 'x' * 20000) == over + 2                  # the folder counts too
+    assert ccc.bytes_over('/x', 'é' * 10000) == over                        # bytes, not characters
 
 
 if __name__ == '__main__':
