@@ -205,8 +205,9 @@ def branch_base(root, pr):
         commit = git('merge-base', f'refs/remotes/{base}', 'HEAD')
         if commit:
             return commit, base
-    return None, 'No base to compare with: ' + (' and '.join(f'{base} has no commit in common or isn’t here' for base in bases if base)
-                                               or 'origin has no default branch here (git remote set-head origin -a)')
+    return None, 'No base to compare with: ' + ' and '.join(
+        f'{base} has no commit in common or isn’t here' if base else
+        'origin has no default branch here (git remote set-head origin -a)' for base in bases)
 
 
 def new_file(root, path):
@@ -943,7 +944,7 @@ def diff_view(f, cards, pick):
     buf = Gtk.TextBuffer()
     for tag, color, back in (('add', '#8ff0a4', '#1f3a29'), ('del', '#ffa39b', '#452726'), ('hunk', '#99c1f1', None)):
         buf.create_tag(tag, foreground=color, paragraph_background=back)
-    buf.create_tag('here', paragraph_background='#55555b')
+    buf.create_tag('here', paragraph_background='#48484e')
     view = Gtk.TextView(buffer=buf, editable=False, accepts_tab=False, css_classes=['ccc-diff'],
                         left_margin=8, right_margin=8, top_margin=4, bottom_margin=12)
     view.set_cursor_from_name('pointer')
@@ -1873,7 +1874,7 @@ class Window(Adw.ApplicationWindow):
         view.add_top_bar(header)
         self.set_content(view)
 
-        self.connect('close-request', self.save)
+        self.connect('close-request', lambda *_: self.finish_note(redraw=False) or self.save())  # a note still being written stays
         self.handles, self.handles_at, self.corner = [], 0.0, None
         drag = Gtk.GestureDrag(propagation_phase=Gtk.PropagationPhase.CAPTURE)
         drag.connect('drag-begin', self.corner_begin)
