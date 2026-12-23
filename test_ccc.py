@@ -267,6 +267,65 @@ def test_git_error():
     assert error('') == error('hint: only hints\n') == 'git failed'
 
 
+RULE, NAMED = '─' * 40, '─' * 28 + ' my-chat ─'
+
+
+def asks(*lines, hint=' tab to amend · esc to cancel', above=('● Bash(ls)', '')):
+    """A screen with a question, as Claude Code 2.1.357 draws it."""
+    return '\n'.join([*above, RULE, *lines, '', hint, NAMED])
+
+
+COMMAND = (' Bash command', ' List the files', '', '╌' * 40, ' ls -a', '╌' * 40, '', ' Do you want to proceed?')
+YES_NO = (' ❯ 1. Yes', '   2. Yes, and switch to auto mode · auto mode handles these prompts for you', '   3. No')
+
+
+def test_question():
+    q = ccc.question(asks(*COMMAND, *YES_NO))
+    assert q['options'] == [('1', 'Yes'), ('3', 'No')] and q['more']  # nothing that allows more than this once
+    assert q['text'] == 'Bash command\nList the files\nls -a\nDo you want to proceed?'
+    assert ccc.question(asks(*COMMAND, *YES_NO)) == q != ccc.question(asks(*COMMAND, *YES_NO).replace('ls -a', 'ls -A'))
+    colours = ('  Ask · Colour', '', '  Which colour do you like?', '  ❯ 1. Red', '       warm', '    2. Blue', '       cold', '    3. Type something else')
+    choose = '  ↑/↓ to navigate · enter to select · esc to cancel'
+    assert ccc.question(asks(*colours, hint=choose))['options'] == [('1', 'Red\nwarm'), ('2', 'Blue\ncold')]
+    plan = ("   Here is Claude's plan:", '', '   - Do it', '', '   Would you like to proceed?', '', '   ❯ 1. Yes, and use auto mode', '     2. Yes, manually approve edits',
+            '     3. Tell Claude what to change', '        shift+tab to approve with this feedback')
+    assert ccc.question(asks(*plan, hint='   ctrl+g to edit in VS Code · ~/.claude/plans/a-b.md · esc to cancel'))['options'] == [('2', 'Yes, manually approve edits')]
+
+    def none(*lines, **kw):
+        assert ccc.question(asks(*lines, **kw)) is None, lines
+    assert ccc.question(asks(*COMMAND, *YES_NO), typing=True) is None  # a digit would be typed
+    none('  Ask · Toppings', '', '  Which?', '  ❯ 1. [ ] Cheese', '    2. [✔] Olives', '       Submit', hint='  ↑/↓ to navigate · space to toggle · esc to cancel')
+    none('  Ask · Toppings', '', '  Which?', '  ❯ 1. [ ] Cheese', '    2. [✔] Olives', hint=choose)
+    none('  Ask  Size ✔   Shape   Submit', '', '  Which shape?', '  ❯ 1. Round', '    2. Square', hint=choose)  # several parts
+    none('  Ask  Size ✔   Shape ✔   Submit', '', '  Size:   Small', '', '  ❯ 1. Submit answers', '    2. Cancel', hint=choose)
+    none(*COMMAND, *YES_NO, hint=' ↑ 37 more lines\n tab to amend · esc to cancel')  # the top is cut off
+    none(*COMMAND[:5], *[' ls'] * 20, *COMMAND[5:], *YES_NO)  # too long for a card
+    none(*COMMAND, *YES_NO, hint=' press a key')
+    none(*COMMAND, '   1. Yes', '   2. No')  # no cursor
+    none(*COMMAND, ' ❯ 2. Yes', '   3. No')  # the first is missing
+    none(' Trust this folder?', '', ' /a/b', '', ' ❯ No, exit', '   Yes, I trust this folder', hint=' enter to confirm · esc to cancel')
+    assert ccc.question('') is ccc.question('● Done\n' + NAMED + '\n❯\xa0\n' + RULE + '\n  ⏸ manual mode on') is None
+    fake = (' ls', ' Do you want to proceed?', ' ❯ 1. Yes', '   2. No', '', ' tab to amend · esc to cancel')  # a command that looks like a question
+    assert ccc.question(asks(*COMMAND[:4], *fake, *COMMAND[5:], *YES_NO))['options'] == [('1', 'Yes'), ('3', 'No')]
+
+
+def test_one_click():
+    for option in ('Yes', 'No', 'No, and tell Claude what to do differently', 'Yes, manually approve edits', 'Red\nwarm'):
+        assert ccc.one_click(option), option
+    for option in ("Yes, and don't ask again for example.com", 'Yes, and switch to accept edits (auto-approve file edits) for this session (shift+tab)',
+                   'Yes, and use auto mode', 'Yes, and\nswitch to auto mode', 'Yes, and something new', 'Type something else', 'Tell Claude what to change\nshift+tab to approve'):
+        assert not ccc.one_click(option), option
+
+
+def test_last_output():
+    box = '\n'.join([NAMED, '❯\xa0Try "fix lint errors"', RULE, '  5h 38% | Sonnet', '  ⏸ manual mode on'])
+    assert ccc.last_output('● Write(a.txt)\n  ⎿  Wrote 1 line\n\n● Created a.txt\n\n✻ Cogitated for 2s\n\n' + box, False) == (
+        '● Write(a.txt)\n  ⎿  Wrote 1 line\n● Created a.txt\n✻ Cogitated for 2s')
+    assert ccc.last_output('✽ Galloping…\n  ⎿  Tip: Run /doctor\n\n' + box, False) == '✽ Galloping…'
+    assert ccc.last_output(asks(*COMMAND, *YES_NO), True).startswith('Bash command\nList the files\nls -a')
+    assert ccc.last_output('', False) == ccc.last_output('', True) == ''
+
+
 if __name__ == '__main__':
     for name, test in list(globals().items()):
         if name.startswith('test_'):
