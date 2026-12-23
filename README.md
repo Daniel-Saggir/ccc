@@ -45,6 +45,9 @@ Open CCC from the app grid, or run `ccc-app`.
 - **Go to… (Alt+K):** type part of a chat's name, its repo or an action, then Enter.
 - **N need you**, in the header, or Alt+W: the next chat that waits for you. The chip next to the chat's name
   opens its pull request.
+- **Board (Alt+0):** every chat as a card, in the columns Needs you, Working and Idle, with the last lines of its
+  output. Click a card (or press Enter on it) to open the chat; ⋮ works as in Projects. The keys for the open chat
+  do nothing while the board covers it.
 - **Stages:** ⋮ on a chat marks its ticket Local (blue), QA on stage 0–11 (orange), Review (purple)
   or Prod (green), shown as a colored dot and a label on the chat.
 - **Worktrees:**
@@ -86,6 +89,7 @@ A chat that leads an agent team shows its teammates live on the right, next to t
 | Keys | Action |
 | --- | --- |
 | Alt+↑ / Alt+↓ | previous / next chat shown in Projects (sorted, filtered and folded as you see it) |
+| Alt+0 | the board of all chats (again: back to the chat) |
 | Alt+W | next chat that needs you |
 | Alt+K | go to a chat or action |
 | Alt+N | new chat (Ctrl+Enter in its window: start) |

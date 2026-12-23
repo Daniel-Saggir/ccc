@@ -34,6 +34,7 @@ VIEW = 'ccc-view-'  # grouped tmux sessions the Teammates pane looks through
 SHELL = os.environ.get('SHELL', '/bin/bash')
 STAGES = {'local': 'Local', 'qa': 'QA', 'review': 'Review', 'prod': 'Prod'}  # colors: .ccc-stage-* in the CSS
 HELP = '''Alt+↑ / Alt+↓   previous / next chat shown in Projects
+Alt+0   board: all chats side by side by status (again: back to the chat)
 Alt+W   next chat that needs you
 Alt+K   go to a chat or action
 Alt+N   new chat (current folder, main checkout or new worktree)
@@ -253,6 +254,16 @@ def notes_message(notes, files):
 def clean(text):
     """Text that is safe to type into a terminal: no control characters but new lines."""
     return re.sub(r'[\x00-\x09\x0b-\x1f\x7f-\x9f]', '', text.expandtabs(4))
+
+
+def last_output(screen, count):
+    """The last lines of a chat's screen (`tmux capture-pane -p`) that say something: no input box, nor what is under
+    it, no rules and no empty lines."""
+    lines = [line.replace('\xa0', ' ').rstrip() for line in screen.splitlines()]
+    rules = [i for i, line in enumerate(lines) if line.startswith('─')]
+    if len(rules) > 1 and lines[rules[-2] + 1].startswith('❯'):
+        lines = lines[:rules[-2]]
+    return '\n'.join([line for line in lines if line.strip(' ─━═╌')][-count:])
 
 
 DIM = re.compile(r'\x1b\[(?:\d+;)*2m.*?(?=\x1b\[(?:0|22)?m|$)')
@@ -1304,7 +1315,7 @@ class GoTo(Adw.Dialog):
     def fill(self):
         while row := self.list.get_row_at_index(0):  # remove_all() takes the placeholder away too
             self.list.remove(row)
-        for text, detail, lamp, fn in go_to(self.entry.get_text(), self.win.all_chats(), self.win.commands):
+        for text, detail, lamp, fn in go_to(self.entry.get_text(), self.win.all_chats(), self.win.commands()):
             line = Gtk.Box(spacing=12)
             line.append(Gtk.Box(valign=Gtk.Align.CENTER, css_classes=['ccc-lamp', lamp]))
             line.append(label(text, hexpand=True, ellipsize=Pango.EllipsizeMode.END))
@@ -1614,6 +1625,7 @@ class Window(Adw.ApplicationWindow):
         # every action: title, shortcut, function. All but the first two are also listed in Go to…
         commands = [('Previous chat', '<Alt>Up', lambda: self.step(-1)), ('Next chat', '<Alt>Down', lambda: self.step(1)),
                     ('Next chat that needs you', '<Alt>w', self.next_waiting), ('Go to…', '<Alt>k', self.go_to),
+                    ('Show or hide the board', '<Alt>0', lambda: (self.btn_chat if self.on_board() else self.btn_board).set_active(True)),
                     ('New chat…', '<Alt>n', self.new_dialog), ('New worktree…', '', lambda: self.new_dialog(where='tree')),
                     ('New chat in main checkout…', '', lambda: self.new_dialog(where='main')),
                     ('New chat in folder…', '', self.pick_folder), ('Resume a past chat', '<Alt>o', self.resume_chat),
@@ -1627,14 +1639,20 @@ class Window(Adw.ApplicationWindow):
                     ('Keyboard shortcuts', '<Alt>h', self.help)]
         if os.path.isdir(f'{REPO}/.git'):
             commands.append(('Check for updates', '', lambda: self.check_updates(True)))
+        # these act on the open chat, which the board hides
+        chat_only = ('Previous chat', 'Next chat', 'Rename this chat…', 'Close this chat…', 'Show the plan', 'Show or hide the terminal',
+                     'Show or hide Projects', 'Show or hide the right pane', 'Show or hide Changes', 'Show or hide Teammates')
         keys = Gtk.ShortcutController(propagation_phase=Gtk.PropagationPhase.CAPTURE)
         for title, accel, fn in commands:
             if accel:  # a dialog that is open keeps its keys to itself
                 keys.add_shortcut(Gtk.Shortcut(trigger=Gtk.ShortcutTrigger.parse_string(accel), action=Gtk.CallbackAction.new(
-                    lambda *_, fn=fn: not self.get_visible_dialog() and (fn() or True))))
+                    lambda *_, fn=fn, title=title: not self.get_visible_dialog() and (
+                        self.on_board() and title in chat_only or fn() or True))))
         self.add_controller(keys)
-        self.commands = [(title, Gtk.accelerator_get_label(*Gtk.accelerator_parse(accel)[1:]) if accel else '', fn)
-                         for title, accel, fn in commands if title not in ('Previous chat', 'Next chat', 'Go to…')]
+        self.commands = lambda: [(title, Gtk.accelerator_get_label(*Gtk.accelerator_parse(accel)[1:]) if accel else '', fn)
+                                 for title, accel, fn in commands if title not in ('Previous chat', 'Next chat', 'Go to…')
+                                 and not (self.on_board() and title in chat_only)]
+        self.chat_actions = []
 
         def action_menu(titles):
             """A menu of some of the commands, with their shortcuts."""
@@ -1645,6 +1663,8 @@ class Window(Adw.ApplicationWindow):
                         a = Gio.SimpleAction.new(f'do{i}', None)
                         a.connect('activate', lambda *_, fn=fn: fn())
                         self.add_action(a)
+                        if title in chat_only:
+                            self.chat_actions.append(a)
                     item = Gio.MenuItem.new(title, f'win.do{i}')
                     if accel:
                         item.set_attribute_value('accel', GLib.Variant('s', accel))
@@ -1673,6 +1693,13 @@ class Window(Adw.ApplicationWindow):
                                   ('New worktree…', 'New chat in main checkout…', 'New chat in folder…', 'Resume a past chat')))
         new.connect('clicked', lambda *_: self.new_dialog())
         header.pack_start(new)
+        self.btn_chat, self.btn_board = Gtk.ToggleButton(label='Chat', active=True), Gtk.ToggleButton(label='Board', tooltip_text='All chats  (Alt+0)')
+        self.btn_board.set_group(self.btn_chat)
+        self.btn_board.connect('toggled', lambda *_: self.switch_view())
+        switch = Gtk.Box(css_classes=['linked'])
+        switch.append(self.btn_chat)
+        switch.append(self.btn_board)
+        header.pack_start(switch)
         line = Gtk.Box(spacing=6)
         line.append(label('Go to…', ellipsize=Pango.EllipsizeMode.END))
         line.append(label('Alt+K', 'ccc-sub', ellipsize=Pango.EllipsizeMode.END))
@@ -1680,7 +1707,7 @@ class Window(Adw.ApplicationWindow):
         go.connect('clicked', lambda *_: self.go_to())
         header.pack_start(go)
         header.pack_end(Gtk.MenuButton(icon_name='open-menu-symbolic', tooltip_text='Menu', menu_model=action_menu(
-            ('Go to…', 'Show the plan', 'Rename this chat…', 'Close this chat…', 'Keyboard shortcuts', 'Check for updates'))))
+            ('Go to…', 'Show or hide the board', 'Show the plan', 'Rename this chat…', 'Close this chat…', 'Keyboard shortcuts', 'Check for updates'))))
         self.btn_update = Gtk.Button(icon_name='software-update-available-symbolic', css_classes=['suggested-action'], visible=False)
         self.btn_update.connect('clicked', lambda *_: self.update())
         header.pack_end(self.btn_update)
@@ -1698,11 +1725,15 @@ class Window(Adw.ApplicationWindow):
                                       tooltip_text='Go to the next chat that needs you  (Alt+W)')
         self.btn_waiting.connect('clicked', lambda *_: self.next_waiting())
         header.pack_end(self.btn_waiting)
-        # in a narrow window Go to… goes first (it is in the menu too), then the PR (a row's ⋮ opens it too) and "need you"
-        for width, hidden in ((900, [go]), (640, [go, slot, self.need_words])):
+        self.columns = Gtk.Box(spacing=20, homogeneous=True, margin_start=20, margin_end=20, margin_top=16, margin_bottom=16)
+        # in a narrow window Go to… goes first and the board's columns stack, then the PR (a row's ⋮ opens it too), "need you"
+        # and the Chat | Board switch go; Go to… and the board are in the menu too
+        for width, hidden in ((900, [go]), (820, [go, slot, self.need_words, switch])):
             narrow = Adw.Breakpoint.new(Adw.BreakpointCondition.parse(f'max-width: {width}px'))
             for w in hidden:
                 narrow.add_setter(w, 'visible', False)
+            narrow.add_setter(self.columns, 'orientation', Gtk.Orientation.VERTICAL)
+            narrow.add_setter(self.columns, 'homogeneous', False)
             self.add_breakpoint(narrow)
         self.set_size_request(510, 345)  # with a breakpoint the window no longer takes its smallest size from what is in it
 
@@ -1802,7 +1833,24 @@ class Window(Adw.ApplicationWindow):
             self.right.set_position(self.state['split'])
         self.inner.connect('notify::max-position', self.place_right)
 
-        self.toasts = Adw.ToastOverlay(child=self.outer)
+        # the board: a list of cards for each status
+        self.cards, self.card_order, self.outputs, self.lists, self.heads = {}, None, {}, {}, {}
+        for group, style, empty in (('waiting', 'ccc-amber', 'No chat needs you'), ('busy', 'ccc-blue', 'No chat is working'),
+                                    ('idle', '', 'No chat is idle')):
+            column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            self.heads[group] = label('', 'heading', style, margin_start=4)
+            cards = self.lists[group] = Gtk.ListBox(css_classes=['ccc-board'], selection_mode=Gtk.SelectionMode.NONE)
+            cards.set_placeholder(label(empty, 'ccc-sub', margin_start=4))
+            cards.set_sort_func(lambda a, b: a.pos - b.pos)
+            cards.connect('row-activated', lambda _, card: card.go())
+            column.append(self.heads[group])
+            column.append(cards)
+            self.columns.append(column)
+        self.views = Gtk.Stack()
+        self.views.add_named(self.outer, 'chat')
+        self.views.add_named(scrolled(self.columns), 'board')
+
+        self.toasts = Adw.ToastOverlay(child=self.views)
         view = Adw.ToolbarView(content=self.toasts)
         view.add_top_bar(header)
         self.set_content(view)
@@ -2011,11 +2059,12 @@ class Window(Adw.ApplicationWindow):
                           'right': self.btn_right.get_active()})
         if not self.is_maximized():
             self.state.update(width=self.get_width(), height=self.get_height())
-        if self.left.get_visible():
+        # what the board hides has no size
+        if self.left.get_mapped():
             self.state['left'] = self.outer.get_position()
-        if self.side.get_visible():
+        if self.side.get_mapped():
             self.state['right'] = self.inner.get_width() - self.inner.get_position()
-        if self.diff.get_visible() and self.team.get_visible():
+        if self.diff.get_mapped() and self.team.get_mapped():
             self.state['split'] = self.right.get_position()
         self.state['last'] = self.current_slot() or self.state.get('last')
         self.write_state()
@@ -2039,7 +2088,7 @@ class Window(Adw.ApplicationWindow):
                 if s['slot']:
                     page = self.pages.get(s['slot'])
                     tabs = page.tab_list() if page else chats.get(s['sessionId'], {}).get('tabs', [])
-                    on_screen = s['slot'] == self.current_slot() and self.is_active()
+                    on_screen = s['slot'] == self.current_slot() and self.is_active() and not self.on_board()
                     chats[s['sessionId']] = {'cwd': s['cwd'], 'slot': s['slot'], 'seen': now, 'tabs': tabs,
                                              'status': s.get('status'),
                                              'unread': now_unread(chats.get(s['sessionId'], {}), s.get('status'), on_screen)}
@@ -2087,17 +2136,19 @@ class Window(Adw.ApplicationWindow):
         child = self.stack.get_visible_child()
         return self.act['cwd'] if self.act else child.cwd if isinstance(child, Page) else HOME
 
-    def show_slot(self, slot, cwd, s=None):
+    def show_slot(self, slot, cwd, s=None, leave_board=True):
         """Show a tmux session of ours; s = the chat opened in it, when known."""
         page = self.pages.get(slot)
         if not page:
             page = self.pages[slot] = Page(self, slot, cwd)
             self.stack.add_child(page)
         self.stack.set_visible_child(page)
-        page.chat.grab_focus()
+        if leave_board:
+            self.btn_chat.set_active(True)
+            page.chat.grab_focus()
         self.sync_term()
         self.act = s or chat_in(self.repos, slot)
-        if self.act and self.unread(self.act):
+        if self.act and self.unread(self.act) and not self.on_board():
             self.state['chats'][self.act['sessionId']]['unread'] = False
         self.draw_title()
         self.tick()
@@ -2110,7 +2161,7 @@ class Window(Adw.ApplicationWindow):
         if was_shown:
             other = next(iter(self.pages.values()), None)
             if other:
-                self.show_slot(other.slot, other.cwd)
+                self.show_slot(other.slot, other.cwd, leave_board=False)
             else:
                 self.stack.set_visible_child(self.empty)
                 self.sync_term()
@@ -2186,8 +2237,8 @@ class Window(Adw.ApplicationWindow):
             self.projects.get_parent().scroll_to(row, None)
 
     def every_chat(self):
-        """All chats in the order of Projects, whatever is filtered or folded: [(session, repo)]."""
-        return [(what, os.path.basename(main_checkout(more[0]))) for kind, what, *more in
+        """All chats in the order of Projects, whatever is filtered or folded: [(session, its worktree)]."""
+        return [(what, more[0]) for kind, what, *more in
                 layout(self.repos, {}, self.finished, set(), self.state.get('sort', 'waiting'), 'all',
                        self.state.get('finished-last', True)) if kind == 'chat']
 
@@ -2206,8 +2257,8 @@ class Window(Adw.ApplicationWindow):
     def all_chats(self):
         """The chats as Go to… lists them."""
         words = {'waiting': 'Needs you', 'busy': 'Working', 'unread': 'Finished'}
-        return [(name_of(s), f"{words.get(lamp_of(s, self.unread(s)), 'Idle')} · {repo}", lamp_of(s, self.unread(s)),
-                 lambda s=s: self.go_chat(s)) for s, repo in self.every_chat()]
+        return [(name_of(s), f"{words.get(lamp_of(s, self.unread(s)), 'Idle')} · {os.path.basename(main_checkout(root))}", lamp_of(s, self.unread(s)),
+                 lambda s=s: self.go_chat(s)) for s, root in self.every_chat()]
 
     def toggle_term(self, key):
         child = self.stack.get_visible_child()
@@ -2385,11 +2436,12 @@ class Window(Adw.ApplicationWindow):
             self.again = True
         else:
             self.busy = True
-            threading.Thread(target=self.work, args=(self.current_slot(), self.act and self.act['pid'], self.side.get_visible(),
-                                                    self.whole.get_active()), daemon=True).start()
+            threading.Thread(target=self.work, args=(self.current_slot(), self.act and self.act['pid'],
+                                                    self.side.get_visible() and not self.on_board(),
+                                                    self.whole.get_active(), self.on_board()), daemon=True).start()
         return True
 
-    def work(self, slot, pid, shown, whole):
+    def work(self, slot, pid, shown, whole, board):
         repos = load()
         act = chat_in(repos, slot, pid)
         view = None
@@ -2410,9 +2462,14 @@ class Window(Adw.ApplicationWindow):
         if act and shown:
             commit, base = branch_base(act['cwd'], prs.get(repo_root(act['cwd'])))
             changes = git_diff(act['cwd'], commit if whole and commit else 'HEAD'), commit, base
-        GLib.idle_add(self.apply, slot, repos, act, changes, view, trees, branches, prs)
+        outputs = {}
+        for s in (s for _, ss in repos for s in ss) if board else ():
+            target = s['pane'] or (s['slot'] and f"={s['slot']}:")  # as in cannot_type()
+            if target:
+                outputs[s['pid']] = last_output(tmux('capture-pane', '-p', '-J', '-t', target), 8 if s.get('status') == 'waiting' else 4)
+        GLib.idle_add(self.apply, slot, repos, act, changes, view, trees, branches, prs, outputs)
 
-    def apply(self, slot, repos, act, changes, view, trees, branches, prs):
+    def apply(self, slot, repos, act, changes, view, trees, branches, prs, outputs):
         self.busy = False
         self.trees, self.branches, self.prs = trees, branches, prs
         self.finished = {path for path, pr in prs.items() if pr and pr['state'] == 'MERGED'}
@@ -2427,8 +2484,12 @@ class Window(Adw.ApplicationWindow):
             self.notify_waiting()
             self.act = act
             self.draw_title()
-            self.changes = changes
-            self.draw_diff()
+            if self.on_board():
+                self.outputs = outputs or self.outputs
+                self.draw_board()
+            else:
+                self.changes = changes
+                self.draw_diff()
             self.draw_team(view)
             self.draw_projects()
         if self.again:
@@ -2456,7 +2517,11 @@ class Window(Adw.ApplicationWindow):
     def draw_title(self):
         child = self.stack.get_visible_child()
         pr = None
-        if self.act:
+        if self.on_board():
+            count, repos = sum(len(ss) for _, ss in self.repos), len({main_checkout(root) for root, _ in self.repos})
+            title, cwd = 'All chats', ''
+            place = f"{count} chat{'s' * (count != 1)} in {repos} repo{'s' * (repos != 1)}"
+        elif self.act:
             title, cwd, root = name_of(self.act), self.act['cwd'], repo_root(self.act['cwd'])
             main, pr = main_checkout(root), self.prs.get(root)
             branch = self.branches.get(root) or (_heads.get(main) if root == main else os.path.basename(root))
@@ -2627,14 +2692,15 @@ class Window(Adw.ApplicationWindow):
         main, unread, pr = main_checkout(root), self.unread(s), self.prs.get(root)
         branch = _heads.get(main, '') if root == main else self.branches.get(root, '')
         # where a chat works, unless its name or the head over it says so
-        at = (os.path.basename(main) if under == 'needs' else branch if root == main else
+        at = (os.path.basename(main) if under in ('needs', 'card') else branch if root == main else
               os.path.basename(root) if under == 'repo' and os.path.basename(root) != name_of(s) else '')
         files = _counts.get(root, (0, 0, None))[2]
         stage = stage_text(self.state.get('stages', {}).get(s['sessionId']))
+        mates = f" · {len(s['team'])} teammate{'s' * (len(s['team']) != 1)}" if under == 'card' and s['team'] else ''
         tip = '\n'.join(filter(None, (
             name_of(s), where(s, unread), s['cwd'].replace(HOME, '~', 1), branch and f'Branch {branch}',
             pr and f'PR {pr_chip(pr)[0]}', files and f"{files} changed file{'s' if files > 1 else ''}", stage and f'Stage: {stage[1]}')))
-        return (lamp_of(s, unread), name_of(s), age_text(s.get('statusUpdatedAt'), time.time()), where(s, unread, at),
+        return (lamp_of(s, unread), name_of(s), age_text(s.get('statusUpdatedAt'), time.time()), where(s, unread, at) + mates,
                 ci_chip(pr), f'±{files}' if files else '', stage, under == 'tree', tip)
 
     def fill_chat(self, row, lamp, name, age, status, ci, files, stage, inset, tip):
@@ -2657,6 +2723,77 @@ class Window(Adw.ApplicationWindow):
         if stage:
             row.stage.set_css_classes([f'ccc-stage-{stage[0]}'])
             row.stage.name.set_label(stage[1])
+
+    # ----- board -----
+
+    def on_board(self):
+        return self.btn_board.get_active()
+
+    def switch_view(self):
+        board = self.on_board()
+        for w in (self.btn_projects, self.btn_term, self.btn_right):
+            w.set_visible(not board)
+        for action in self.chat_actions:
+            action.set_enabled(not board)
+        if board:
+            self.draw_board()
+        self.views.set_visible_child_name('board' if board else 'chat')
+        child = self.stack.get_visible_child()
+        if board:
+            first = next(iter(self.cards.values()), None)
+            (first or self.btn_board).grab_focus()
+        elif isinstance(child, Page):
+            child.chat.grab_focus()
+        self.draw_title()
+        self.tick()
+
+    def draw_board(self):
+        """A card for every chat, whatever Projects filters. They live and change in place like its rows."""
+        old, self.cards = self.cards, {}
+        held = any(card.more.get_active() for card in old.values())  # an open menu closes when its card moves
+        groups = dict.fromkeys(self.lists, 0)
+        for s, root in self.every_chat():
+            card = self.cards[s['pid'], s['sessionId']] = old.pop((s['pid'], s['sessionId']), None) or self.chat_card()
+            card.session, card.root, card.pos = s, root, len(self.cards)
+            group = group_of(s)
+            groups[group] += 1
+            face = self.chat_face(root, 'card', s)
+            if face != card.face:
+                card.face = face
+                self.fill_chat(card, *face)
+            card.open.set_visible(group == 'waiting')
+            card.output.set_label(self.outputs.get(s['pid'], ''))
+            card.output.set_visible(bool(card.output.get_label()))
+            if card.get_parent() is not self.lists[group] and not (held and card.get_parent()):
+                focused = card.get_state_flags() & Gtk.StateFlags.FOCUS_WITHIN
+                if card.get_parent():
+                    card.get_parent().remove(card)
+                self.lists[group].append(card)
+                if focused:
+                    card.grab_focus()
+        for card in old.values():
+            card.get_parent().remove(card)
+        order = [(key, group_of(card.session)) for key, card in self.cards.items()]
+        for group, cards in self.lists.items():
+            if order != self.card_order and not held:
+                cards.invalidate_sort()
+            self.heads[group].set_label(f'{dict(SHOWS)[group]} · {groups[group]}')
+        self.card_order = None if held else order
+
+    def chat_card(self):
+        """A chat's row with its last output under it, and for a waiting chat a button to open it."""
+        card = self.chat_row()
+        card.go = lambda: self.go_chat(card.session)
+        line, box = card.get_child(), Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        card.set_child(None)
+        card.output = label('', 'monospace', 'ccc-output', wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, lines=3,
+                            ellipsize=Pango.EllipsizeMode.END)
+        card.open = Gtk.Button(label='Open chat', halign=Gtk.Align.START, css_classes=['ccc-open-chat'])
+        card.open.connect('clicked', lambda *_: card.go())
+        for w in (line, card.output, card.open):
+            box.append(w)
+        card.set_child(box)
+        return card
 
     def more_button(self, row):
         """The ⋮ of a row, shown while the pointer or the focus is on the row; a right-click opens its menu too."""
@@ -3051,6 +3188,13 @@ class App(Adw.Application):
             .ccc-message textview, .ccc-message text { background: transparent; }
             .ccc-pills flowboxchild { padding: 0; }
             .ccc-goto { padding: 0 8px; min-height: 38px; }
+            .ccc-board { background: none; }
+            .ccc-board row.ccc-chat { padding: 10px 14px 12px 14px; margin-bottom: 10px; border-radius: 12px; }
+            .ccc-board row.ccc-chat:not(.ccc-waiting) { background: alpha(currentColor, 0.08); }
+            .ccc-board row.ccc-chat:not(.ccc-waiting):hover { background: alpha(currentColor, 0.12); }
+            .ccc-board row.ccc-waiting:hover { background: alpha(#f5c211, 0.22); }
+            .ccc-output { background: #1d1d20; color: #dededf; border-radius: 8px; padding: 8px 12px; }
+            .ccc-open-chat { min-height: 24px; }
             .ccc-section { border-radius: 0; border-top: 1px solid alpha(currentColor, 0.12); padding: 0 14px 0 10px; min-height: 40px; }
             .ccc-section:checked { background: none; }
             .ccc-section:hover { background: alpha(currentColor, 0.07); }
