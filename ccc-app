@@ -34,7 +34,9 @@ VIEW = 'ccc-view-'  # grouped tmux sessions the Teammates pane looks through
 SHELL = os.environ.get('SHELL', '/bin/bash')
 STAGES = {'local': 'Local', 'qa': 'QA', 'review': 'Review', 'prod': 'Prod'}  # colors: .ccc-stage-* in the CSS
 HELP = '''Alt+↑ / Alt+↓   previous / next chat shown in Projects
-Alt+N   new chat (same folder)
+Alt+W   next chat that needs you
+Alt+K   go to a chat or action
+Alt+N   new chat (current folder, main checkout or new worktree)
 Alt+O   resume a past chat
 Alt+X   close the chat
 Alt+R   rename the chat
@@ -435,6 +437,14 @@ def layout(repos, trees, finished, folded, sort='waiting', show='all', finished_
     return rows + [row for _, block in sorted(blocks, key=lambda block: block[0]) for row in block]
 
 
+def go_to(text, chats, commands):
+    """What Go to… lists for a search: (title, detail, lamp style, what it does). chats = [(name, detail, lamp, fn)] in order,
+    commands = [(title, shortcut, fn)]; the chats come first."""
+    words = text.lower().split()
+    return [item for item in [*chats, *((title, keys, 'none', fn) for title, keys, fn in commands)]
+            if all(word in f'{item[0]} {item[1]}'.lower() for word in words)]
+
+
 def age_text(ms, now):
     """How long ago ms (Claude's timestamps are in milliseconds) was: now, 2m, 3h, 1d."""
     minutes = int(now - ms / 1000) // 60 if ms else None
@@ -458,6 +468,11 @@ def next_counts(wanted, counts, now):
                                                          counts[root][0] if root in counts else 0))[:2]
 
 
+def can_open(s):
+    """A chat in a terminal outside tmux can only be used there."""
+    return bool(s['slot'] or s['pane'] or s.get('kind') == 'bg')
+
+
 def neighbour(ids, current, d):
     """The id one step up (d=-1) or down (d=1) from current, around the ends. From a chat that isn't listed
     (filtered out or folded away): down is the first one, up the last."""
@@ -477,12 +492,58 @@ def slot_options(name, att=None):
     return args
 
 
+def slot_args(name, cwd, cmd, att=None):
+    """tmux's arguments for a session running cmd. TMUX is unset inside, so Claude puts teammates on its own swarm server."""
+    return ['new-session', '-d', '-s', name, '-c', cwd, '-x', '200', '-y', '50', '-e', 'PATH=' + os.environ['PATH'],
+            f'unset TMUX TMUX_PANE; exec {cmd}', *slot_options(name, att)]
+
+
 def new_slot(cwd, cmd, att=None):
-    """A tmux session running cmd. TMUX is unset inside, so Claude puts teammates on its own swarm server."""
     name = PREFIX + uuid.uuid4().hex[:6]
-    tmux('new-session', '-d', '-s', name, '-c', cwd, '-x', '200', '-y', '50', '-e', 'PATH=' + os.environ['PATH'],
-         f'unset TMUX TMUX_PANE; exec {cmd}', *slot_options(name, att))
+    tmux(*slot_args(name, cwd, cmd, att))
     return name
+
+
+def claude_args(name='', message=''):
+    """Claude's arguments for a new chat, for the shell. The message comes last, after --, so one that starts with a
+    dash isn't read as an option."""
+    return ' '.join((['--name', shlex.quote(name)] if name else []) + (['--', shlex.quote(message)] if message.strip() else []))
+
+
+def bytes_over(cwd, cmd):
+    """By how many bytes a chat's command is too long: tmux takes 16364 bytes of arguments, each with its end mark."""
+    return max(0, sum(len(os.fsencode(arg)) + 1 for arg in slot_args(PREFIX + 'xxxxxx', cwd, cmd)) - 16364)
+
+
+def git_error(r, default):
+    lines = [line for line in r.stderr.strip().splitlines() if not line.startswith('hint:')]
+    return (lines or [default])[-1].removeprefix('fatal: ')
+
+
+def new_worktree(root, name):
+    """A worktree in .claude/worktrees/NAME (where `claude --worktree` puts them) on branch NAME: the existing
+    branch, else a new one from origin's default branch. What git ignores is linked in before Claude starts,
+    so the chat gets the repo's .claude/ settings, CLAUDE.md files, config overrides and node_modules.
+    Returns (its path, '') or (None, what went wrong)."""
+    path = os.path.join(root, '.claude', 'worktrees', name)
+    git = ['git', '-C', root]
+    if subprocess.run([*git, 'rev-parse', '--verify', '--quiet', f'refs/heads/{name}'], capture_output=True).returncode == 0:
+        add = [*git, 'worktree', 'add', path, name]
+    elif subprocess.run([*git, 'rev-parse', '--verify', '--quiet', 'HEAD'], capture_output=True).returncode:
+        add = [*git, 'worktree', 'add', '--orphan', '-b', name, path]  # a repo with no commits yet
+    else:
+        # ponytail: no fetch first, so the base is origin's default branch as of the last fetch
+        base = subprocess.run([*git, 'symbolic-ref', '--short', 'refs/remotes/origin/HEAD'],
+                              capture_output=True, text=True).stdout.strip() or 'HEAD'
+        add = [*git, 'worktree', 'add', '--no-track', '-b', name, path, base]
+    r = subprocess.run(add, capture_output=True, text=True)
+    if r.returncode:
+        return None, git_error(r, 'git worktree add failed')
+    try:
+        link_ignored(root, path)
+    except OSError as e:
+        return None, f'The worktree was made, but linking the files git ignores failed: {e}'
+    return path, ''
 
 
 def adopt(pane, cwd):
@@ -899,6 +960,192 @@ class PlanView(Adw.Dialog):
         self.preview.set_child(markdown_view(text))
 
 
+class NewChat(Adw.Dialog):
+    """Start a chat: which repo, where in it, its name and a first message.
+    where = the place chosen at first: 'here' (the folder cwd), 'main' (the repo's main checkout) or 'tree' (a new worktree)."""
+
+    def __init__(self, win, cwd, where):
+        super().__init__(title='New chat', content_width=500)
+        self.win, self.cwd, self.home = win, cwd, main_checkout(repo_root(cwd))
+        repos = sorted({self.home, *(main_checkout(root) for root, _ in win.repos)}, key=lambda root: os.path.basename(root).lower())
+        self.repo, self.where = self.home, where
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_start=20, margin_end=20, margin_top=20)
+        box.append(label('New chat', 'title-3'))
+        self.repos = self.pills(box, 'Repo', [(root, os.path.basename(root) or root, root) for root in repos], self.pick_repo)
+        self.places = self.pills(box, 'Where it works', [('here', 'Current folder', None), ('main', 'Main checkout', None),
+                                                         ('tree', 'New worktree', None)], self.pick_place)
+        self.path = label('', 'caption', 'ccc-sub', ellipsize=Pango.EllipsizeMode.START)
+        box.append(self.path)
+        self.name = Gtk.Entry(activates_default=True)
+        self.name_label = label('Name', margin_top=8, mnemonic_widget=self.name)  # names the field for a screen reader
+        self.name.connect('changed', lambda *_: self.sync())
+        self.message = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, accepts_tab=False, left_margin=10, right_margin=10,
+                                    top_margin=8, bottom_margin=8)
+        self.message.get_buffer().connect('changed', lambda *_: self.sync())
+        self.error = label('', 'error', wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, margin_start=20, margin_end=20,
+                           margin_top=8)  # its line is always there: an open dialog doesn't grow
+        for w in (self.name_label, self.name,
+                  label('First message (optional)', margin_top=8, mnemonic_widget=self.message),
+                  Gtk.ScrolledWindow(child=self.message, css_classes=['ccc-message'], min_content_height=76, max_content_height=240,
+                                     propagate_natural_height=True)):
+            box.append(w)
+        cancel = Gtk.Button(label='Cancel')
+        cancel.connect('clicked', lambda *_: self.close())
+        self.start = Gtk.Button(label='Start chat', css_classes=['suggested-action'], tooltip_text='Ctrl+Enter')
+        self.start.connect('clicked', lambda *_: self.submit())
+        buttons = Gtk.Box(spacing=8, halign=Gtk.Align.END, margin_top=8, margin_bottom=20, margin_end=20)
+        buttons.append(cancel)
+        buttons.append(self.start)
+        self.form = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        # in a low window the fields scroll; the error and the buttons stay in view
+        for w in (Gtk.ScrolledWindow(child=box, hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True, vexpand=True),
+                  self.error, buttons):
+            self.form.append(w)
+        self.set_child(self.form)
+        self.set_default_widget(self.start)
+        self.set_focus(self.name)
+        keys = Gtk.ShortcutController(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        for accel in ('<Control>Return', '<Control>KP_Enter'):
+            keys.add_shortcut(shortcut(accel, self.submit))
+        self.add_controller(keys)
+        self.sync()
+
+    def pills(self, box, title, choices, pick):
+        """A titled row of choices, one of them pressed: {value: button}."""
+        box.append(label(title, margin_top=8))
+        flow = Gtk.FlowBox(css_classes=['ccc-pills'], selection_mode=Gtk.SelectionMode.NONE, column_spacing=6, row_spacing=6, max_children_per_line=4,
+                           halign=Gtk.Align.START)
+        buttons = {}
+        for value, text, tip in choices:
+            buttons[value] = Gtk.ToggleButton(child=Gtk.Label(label=text, ellipsize=Pango.EllipsizeMode.END), tooltip_text=tip)
+            buttons[value].connect('clicked', lambda _, value=value: pick(value))
+            flow.append(buttons[value])
+            buttons[value].get_parent().set_focusable(False)  # the button takes the focus, not its cell too
+        box.append(flow)
+        return buttons
+
+    def pick_repo(self, repo):
+        self.repo = repo
+        self.sync()
+
+    def pick_place(self, where):
+        self.where = where
+        self.sync()
+
+    def command(self, name):
+        buf = self.message.get_buffer()
+        return f'{CLAUDE} {claude_args(name, buf.get_text(buf.get_start_iter(), buf.get_end_iter(), True))}'.strip()
+
+    def sync(self):
+        """Show the choices made, and what follows from them."""
+        self.places['here'].set_sensitive(self.repo == self.home)
+        self.places['tree'].set_sensitive(os.path.isdir(os.path.join(self.repo, '.git')))  # a plain folder has no worktrees
+        if not self.places[self.where].get_sensitive():
+            self.where = 'main'
+        for buttons, chosen in ((self.repos, self.repo), (self.places, self.where)):
+            for value, button in buttons.items():
+                button.set_active(value == chosen)
+        tree, name = self.where == 'tree', self.name.get_text().strip()
+        named = name or ('wt-xxxxxx' if tree else '')  # as long as the random name
+        path = {'here': self.cwd, 'main': self.repo, 'tree': f'{self.repo}/.claude/worktrees/{named}'}[self.where]
+        self.path.set_label((path if name or not tree else os.path.dirname(path) + '/…').replace(HOME, '~', 1))
+        self.name_label.set_label('Name (also the branch)' if tree else 'Name')
+        self.name.set_placeholder_text('New or existing branch (empty: a random name)' if tree else 'Empty: none')
+        over = bytes_over(path, self.command(named))
+        self.fail(f'The first message is about {over} characters too long. Shorten it, or paste it into the chat once it has started.'
+                  if over else '')
+        self.start.set_sensitive(not over)
+
+    def fail(self, error):
+        self.error.set_label(error)
+
+    def submit(self):
+        if not self.start.get_sensitive() or not self.form.get_sensitive():
+            return
+        name = self.name.get_text().strip()
+        if self.where != 'tree':
+            self.done(self.cwd if self.where == 'here' else self.repo, name)
+            return
+        name, repo = name or 'wt-' + uuid.uuid4().hex[:6], self.repo
+        self.busy(True)
+
+        def work():
+            path, error = new_worktree(repo, name)
+            GLib.idle_add(made, path, error)
+
+        def made(path, error):
+            self.busy(False)
+            if path:
+                self.done(path, name)
+            else:
+                self.fail(error)
+        threading.Thread(target=work, daemon=True).start()
+
+    def busy(self, on):
+        self.form.set_sensitive(not on)
+        self.set_can_close(not on)  # what was typed must still be here if git refuses
+        self.start.set_label('Creating the worktree…' if on else 'Start chat')
+
+    def done(self, cwd, name):
+        command = self.command(name)
+        self.close()
+        self.win.show_slot(new_slot(cwd, command), cwd)
+
+
+class GoTo(Adw.Dialog):
+    """One search field over every chat and action (Alt+K)."""
+
+    def __init__(self, win):
+        super().__init__(title='Go to', content_width=580)
+        self.win = win
+        self.entry = Gtk.SearchEntry(placeholder_text='Go to a chat or action')
+        self.entry.connect('search-changed', lambda *_: self.fill())
+        self.entry.connect('activate', lambda *_: self.go(self.list.get_selected_row()))
+        self.entry.connect('stop-search', lambda *_: self.close())
+        self.entry.set_search_delay(0)
+        self.list = Gtk.ListBox(css_classes=['navigation-sidebar'], activate_on_single_click=True)
+        self.list.set_placeholder(Gtk.Label(label='Nothing matches', css_classes=['ccc-sub'], margin_top=14, margin_bottom=14))
+        self.list.connect('row-activated', lambda _, row: self.go(row))
+        close = Gtk.Button(label='Close', css_classes=['flat'], halign=Gtk.Align.END)
+        close.connect('clicked', lambda *_: self.close())
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_start=8, margin_end=8, margin_top=8, margin_bottom=8)
+        box.append(self.entry)
+        box.append(Gtk.ScrolledWindow(child=self.list, hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True, min_content_height=380))
+        box.append(close)
+        self.set_child(box)
+        self.set_focus(self.entry)
+        keys = Gtk.ShortcutController(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        for accel, fn in (('Up', lambda: self.move(-1)), ('Down', lambda: self.move(1)), ('<Alt>k', self.close)):
+            keys.add_shortcut(shortcut(accel, fn))
+        self.add_controller(keys)
+        self.fill()
+
+    def fill(self):
+        while row := self.list.get_row_at_index(0):  # remove_all() takes the placeholder away too
+            self.list.remove(row)
+        for text, detail, lamp, fn in go_to(self.entry.get_text(), self.win.all_chats(), self.win.commands):
+            line = Gtk.Box(spacing=12)
+            line.append(Gtk.Box(valign=Gtk.Align.CENTER, css_classes=['ccc-lamp', lamp]))
+            line.append(label(text, hexpand=True, ellipsize=Pango.EllipsizeMode.END))
+            line.append(label(detail, 'ccc-sub'))
+            row = Gtk.ListBoxRow(child=line, css_classes=['ccc-goto'])
+            row.go = fn
+            self.list.append(row)
+        self.list.select_row(self.list.get_row_at_index(0))
+
+    def move(self, d):
+        row = self.list.get_selected_row()
+        to = row and self.list.get_row_at_index(row.get_index() + d)
+        if to:
+            self.list.select_row(to)
+            self.list.get_parent().scroll_to(to, None)
+
+    def go(self, row):
+        if row:
+            self.close()
+            row.go()
+
+
 class Page(Gtk.Paned):
     """One chat: a terminal attached to its tmux session, with an optional shell under it."""
 
@@ -1178,27 +1425,78 @@ class Window(Adw.ApplicationWindow):
         self.rows, self.order = {}, []  # the Projects rows by (pid, session id) or (kind, folder); their keys as last sorted
         self.trees, self.branches, self.prs, self.waiting = {}, {}, {}, None
 
+        # every action: title, shortcut, function. All but the first two are also listed in Go to…
+        commands = [('Previous chat', '<Alt>Up', lambda: self.step(-1)), ('Next chat', '<Alt>Down', lambda: self.step(1)),
+                    ('Next chat that needs you', '<Alt>w', self.next_waiting), ('Go to…', '<Alt>k', self.go_to),
+                    ('New chat…', '<Alt>n', self.new_dialog), ('New worktree…', '', lambda: self.new_dialog(where='tree')),
+                    ('New chat in main checkout…', '', lambda: self.new_dialog(where='main')),
+                    ('New chat in folder…', '', self.pick_folder), ('Resume a past chat', '<Alt>o', self.resume_chat),
+                    ('Rename this chat…', '<Alt>r', self.rename), ('Close this chat…', '<Alt>x', self.close_chat),
+                    ('Show the plan', '<Alt>p', self.show_plan),
+                    ('Show or hide the terminal', '<Alt>j', lambda: self.toggle_term(True)),
+                    ('Show or hide Projects', '<Alt>Left', lambda: self.flip(self.btn_projects)),
+                    ('Show or hide the right pane', '<Alt>Right', lambda: self.flip(self.btn_right)),
+                    ('Show or hide Changes', '<Alt>d', lambda: self.flip(self.btn_diff)),
+                    ('Show or hide Teammates', '<Alt>t', lambda: self.flip(self.btn_team)),
+                    ('Keyboard shortcuts', '<Alt>h', self.help)]
+        if os.path.isdir(f'{REPO}/.git'):
+            commands.append(('Check for updates', '', lambda: self.check_updates(True)))
+        keys = Gtk.ShortcutController(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        for title, accel, fn in commands:
+            if accel:  # a dialog that is open keeps its keys to itself
+                keys.add_shortcut(Gtk.Shortcut(trigger=Gtk.ShortcutTrigger.parse_string(accel), action=Gtk.CallbackAction.new(
+                    lambda *_, fn=fn: not self.get_visible_dialog() and (fn() or True))))
+        self.add_controller(keys)
+        self.commands = [(title, Gtk.accelerator_get_label(*Gtk.accelerator_parse(accel)[1:]) if accel else '', fn)
+                         for title, accel, fn in commands if title not in ('Previous chat', 'Next chat', 'Go to…')]
+
+        def action_menu(titles):
+            """A menu of some of the commands, with their shortcuts."""
+            menu = Gio.Menu()
+            for i, (title, accel, fn) in enumerate(commands):
+                if title in titles:
+                    if not self.lookup_action(f'do{i}'):
+                        a = Gio.SimpleAction.new(f'do{i}', None)
+                        a.connect('activate', lambda *_, fn=fn: fn())
+                        self.add_action(a)
+                    item = Gio.MenuItem.new(title, f'win.do{i}')
+                    if accel:
+                        item.set_attribute_value('accel', GLib.Variant('s', accel))
+                    menu.append_item(item)
+            return menu
+
         header = Adw.HeaderBar()
         self.title = Adw.WindowTitle(title='CCC')
-        header.set_title_widget(self.title)
+        self.chip = Gtk.Button(css_classes=['ccc-pr'], valign=Gtk.Align.CENTER, visible=False)
+        chip = Gtk.Box(spacing=5)
+        chip.append(label('PR'))
+        self.chip.state = label('', ellipsize=Pango.EllipsizeMode.END)
+        chip.append(self.chip.state)
+        self.chip.set_child(chip)
+        self.chip.connect('clicked', lambda *_: open_uri(self.chip.url))
+        centre = Gtk.Box(spacing=10)
+        centre.append(self.title)
+        slot = Gtk.Box()  # hidden in a narrow window, whether or not there is a PR
+        slot.append(self.chip)
+        centre.append(slot)
+        header.set_title_widget(centre)
         self.btn_projects = icon_button('sidebar-show-symbolic', 'Projects  (Alt+←)', self.layout, toggle=True)
         header.pack_start(self.btn_projects)
-        header.pack_start(icon_button('tab-new-symbolic', 'New chat  (Alt+N)', self.new_named_chat))
-        header.pack_start(icon_button('document-open-recent-symbolic', 'Resume a past chat  (Alt+O)', self.resume_chat))
-        menu = Gio.Menu()
-        for text, action in (('New chat in folder…', 'folder'), ('New worktree in folder…', 'worktree-folder'),
-                             ('Rename chat', 'rename'), ('Close chat', 'close-chat'), ('Keyboard shortcuts', 'help')):
-            menu.append(text, 'win.' + action)
-        for action, fn in (('folder', self.pick_folder), ('worktree-folder', self.pick_worktree_repo), ('rename', self.rename),
-                           ('close-chat', self.close_chat), ('help', self.help)):
-            a = Gio.SimpleAction.new(action, None)
-            a.connect('activate', lambda *_, fn=fn: fn())
-            self.add_action(a)
-        header.pack_end(Gtk.MenuButton(icon_name='open-menu-symbolic', menu_model=menu, tooltip_text='Menu'))
-        self.btn_update = Gtk.Button(icon_name='view-refresh-symbolic', tooltip_text='Check for updates',
-                                     visible=os.path.isdir(f'{REPO}/.git'))
-        self.btn_update.connect('clicked', lambda *_: self.update() if self.behind else self.check_updates(True))
-        self.behind = 0
+        new = Adw.SplitButton(child=label('New chat', ellipsize=Pango.EllipsizeMode.END), tooltip_text='New chat  (Alt+N)', css_classes=['raised'],
+                              dropdown_tooltip='More ways to start a chat', menu_model=action_menu(
+                                  ('New worktree…', 'New chat in main checkout…', 'New chat in folder…', 'Resume a past chat')))
+        new.connect('clicked', lambda *_: self.new_dialog())
+        header.pack_start(new)
+        line = Gtk.Box(spacing=6)
+        line.append(label('Go to…', ellipsize=Pango.EllipsizeMode.END))
+        line.append(label('Alt+K', 'ccc-sub', ellipsize=Pango.EllipsizeMode.END))
+        go = Gtk.Button(child=line, css_classes=['flat', 'ccc-plain'], tooltip_text='Go to a chat or action  (Alt+K)')
+        go.connect('clicked', lambda *_: self.go_to())
+        header.pack_start(go)
+        header.pack_end(Gtk.MenuButton(icon_name='open-menu-symbolic', tooltip_text='Menu', menu_model=action_menu(
+            ('Go to…', 'Show the plan', 'Rename this chat…', 'Close this chat…', 'Keyboard shortcuts', 'Check for updates'))))
+        self.btn_update = Gtk.Button(icon_name='software-update-available-symbolic', css_classes=['suggested-action'], visible=False)
+        self.btn_update.connect('clicked', lambda *_: self.update())
         header.pack_end(self.btn_update)
         self.btn_right = icon_button('sidebar-show-right-symbolic', 'Right pane  (Alt+→)', self.layout, toggle=True)
         header.pack_end(self.btn_right)
@@ -1210,6 +1508,22 @@ class Window(Adw.ApplicationWindow):
         self.btn_term = icon_button('utilities-terminal-symbolic', 'Terminal  (Alt+J)',
                                     lambda: self.syncing or self.toggle_term(False), toggle=True)
         header.pack_end(self.btn_term)
+        need = Gtk.Box(spacing=4, halign=Gtk.Align.CENTER)
+        self.need_count, self.need_words = label(''), label('')
+        need.append(self.need_count)
+        need.append(self.need_words)
+        self.btn_waiting = Gtk.Button(child=need, css_classes=['ccc-need'], visible=False, valign=Gtk.Align.CENTER,
+                                      tooltip_text='Go to the next chat that needs you  (Alt+W)')
+        self.btn_waiting.connect('clicked', lambda *_: self.next_waiting())
+        header.pack_end(self.btn_waiting)
+        # in a narrow window these go first (the menu's Go to… still has what they do), then the PR (a row's ⋮ opens it too) and "need you"
+        spare = [go, self.btn_diff, self.btn_team]
+        for width, hidden in ((900, spare), (640, [*spare, slot, self.need_words])):
+            narrow = Adw.Breakpoint.new(Adw.BreakpointCondition.parse(f'max-width: {width}px'))
+            for w in hidden:
+                narrow.add_setter(w, 'visible', False)
+            self.add_breakpoint(narrow)
+        self.set_size_request(510, 315)  # with a breakpoint the window no longer takes its smallest size from what is in it
 
         # left: projects
         self.projects = Gtk.ListBox(css_classes=['navigation-sidebar'], activate_on_single_click=True)
@@ -1222,12 +1536,6 @@ class Window(Adw.ApplicationWindow):
         nothing.append(self.nothing)
         nothing.append(self.show_all)
         self.projects.set_placeholder(nothing)
-        folder = Gtk.Button(label='New chat in folder…', css_classes=['flat'], margin_start=6, margin_end=6,
-                            margin_top=6, margin_bottom=6)
-        folder.connect('clicked', lambda *_: self.pick_folder())
-        worktree_folder = Gtk.Button(label='New worktree in folder…', css_classes=['flat'], margin_start=6, margin_end=6,
-                                     margin_bottom=6)
-        worktree_folder.connect('clicked', lambda *_: self.pick_worktree_repo())
         left_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.filter = Gtk.SearchEntry(placeholder_text='Search chats', margin_start=8, margin_end=8, margin_top=8)
         self.filter.connect('search-changed', lambda *_: self.draw_projects())
@@ -1235,8 +1543,6 @@ class Window(Adw.ApplicationWindow):
         chips = Gtk.Box(spacing=2, margin_start=8, margin_end=8, margin_top=6, margin_bottom=2)
         left_body.append(chips)
         left_body.append(scrolled(self.projects))
-        left_body.append(folder)
-        left_body.append(worktree_folder)
         menu = Gio.Menu()
         section = Gio.Menu()
         for value, text in SORTS:
@@ -1270,7 +1576,7 @@ class Window(Adw.ApplicationWindow):
         # middle: one page per chat
         self.stack = Gtk.Stack(hexpand=True)
         start = Gtk.Button(label='New chat', css_classes=['pill', 'suggested-action'], halign=Gtk.Align.CENTER)
-        start.connect('clicked', lambda *_: self.new_named_chat())
+        start.connect('clicked', lambda *_: self.new_dialog())
         self.empty = Adw.StatusPage(icon_name='utilities-terminal-symbolic', title='No chat open',
                                     description='Pick one in Projects, or start a new one.', child=start)
         self.stack.add_child(self.empty)
@@ -1318,14 +1624,6 @@ class Window(Adw.ApplicationWindow):
         view.add_top_bar(header)
         self.set_content(view)
 
-        keys = Gtk.ShortcutController(propagation_phase=Gtk.PropagationPhase.CAPTURE)
-        for accel, fn in (('<Alt>Up', lambda: self.step(-1)), ('<Alt>Down', lambda: self.step(1)),
-                          ('<Alt>n', self.new_named_chat), ('<Alt>o', self.resume_chat), ('<Alt>x', self.close_chat),
-                          ('<Alt>r', self.rename), ('<Alt>j', lambda: self.toggle_term(True)), ('<Alt>Right', lambda: self.flip(self.btn_right)),
-                          ('<Alt>Left', lambda: self.flip(self.btn_projects)), ('<Alt>d', lambda: self.flip(self.btn_diff)),
-                          ('<Alt>t', lambda: self.flip(self.btn_team)), ('<Alt>h', self.help), ('<Alt>p', self.show_plan)):
-            keys.add_shortcut(shortcut(accel, fn))
-        self.add_controller(keys)
         self.connect('close-request', self.save)
         self.handles, self.handles_at, self.corner = [], 0.0, None
         drag = Gtk.GestureDrag(propagation_phase=Gtk.PropagationPhase.CAPTURE)
@@ -1348,7 +1646,7 @@ class Window(Adw.ApplicationWindow):
         GLib.timeout_add_seconds(2, self.tick)
         self.tick()
         self.serve()
-        if self.btn_update.get_visible():
+        if os.path.isdir(f'{REPO}/.git'):
             self.check_updates()
             GLib.timeout_add_seconds(1800, lambda: self.check_updates() or True)
 
@@ -1625,10 +1923,8 @@ class Window(Adw.ApplicationWindow):
         self.show_slot(slot, cwd)
         return slot
 
-    def new_named_chat(self, cwd=None):
-        cwd = cwd or self.current_cwd()
-        self.ask(f'New chat in {os.path.basename(cwd) or cwd}', 'Start', 'Name (empty: none)',
-                 lambda name: self.new_chat(cwd=cwd, args=f'--name {shlex.quote(name)}' if name else ''))
+    def new_dialog(self, cwd=None, where='here'):
+        NewChat(self, cwd or self.current_cwd(), where).present(self)
 
     def ask(self, heading, action, placeholder, then, text=''):
         """A dialog with one text field: then(text) runs on the action button or Enter, empty text included."""
@@ -1646,29 +1942,57 @@ class Window(Adw.ApplicationWindow):
     def resume_chat(self):
         self.new_chat(args='--resume')
 
-    def pick_folder(self, title='Start a chat in…', start=None):
-        start = start or (lambda path: self.new_named_chat(cwd=path))
-
+    def pick_folder(self):
         def done(dialog, result):
             try:
                 folder = dialog.select_folder_finish(result)
             except GLib.Error:
                 return
-            start(folder.get_path())
-        dialog = Gtk.FileDialog(title=title, initial_folder=Gio.File.new_for_path(self.current_cwd()))
+            self.new_dialog(folder.get_path())
+        dialog = Gtk.FileDialog(title='Start a chat in…', initial_folder=Gio.File.new_for_path(self.current_cwd()))
         dialog.select_folder(self, None, done)
 
     def ring(self):
         """The rows of the chats that can be opened, by pid, as Projects shows them: sorted, filtered and folded."""
         shown = [(row, row.session) for row in self.projects.observe_children() if hasattr(row, 'session')]
-        return {s['pid']: row for row, s in shown if s['slot'] or s['pane'] or s.get('kind') == 'bg'}
+        return {s['pid']: row for row, s in shown if can_open(s)}
 
     def step(self, d):
         ring = self.ring()
         pid = neighbour(list(ring), self.act and self.act['pid'], d)
         if pid:
-            self.open_session(ring[pid].session)
-            self.projects.get_parent().scroll_to(ring[pid], None)
+            self.go_chat(ring[pid].session)
+
+    def go_chat(self, s):
+        """Open a chat and scroll to its row, if it is listed."""
+        self.open_session(s)
+        row = self.rows.get((s['pid'], s['sessionId']))
+        if row:
+            self.projects.get_parent().scroll_to(row, None)
+
+    def every_chat(self):
+        """All chats in the order of Projects, whatever is filtered or folded: [(session, repo)]."""
+        return [(what, os.path.basename(main_checkout(more[0]))) for kind, what, *more in
+                layout(self.repos, {}, self.finished, set(), self.state.get('sort', 'waiting'), 'all',
+                       self.state.get('finished-last', True)) if kind == 'chat']
+
+    def next_waiting(self):
+        waiting = [s for s, _ in self.every_chat() if s.get('status') == 'waiting']
+        chats = {s['pid']: s for s in waiting if can_open(s)} or {s['pid']: s for s in waiting}
+        pid = neighbour(list(chats), self.act and self.act['pid'], 1)
+        if pid:
+            self.go_chat(chats[pid])
+        else:
+            self.toast('No chat needs you')
+
+    def go_to(self):
+        GoTo(self).present(self)
+
+    def all_chats(self):
+        """The chats as Go to… lists them."""
+        words = {'waiting': 'Needs you', 'busy': 'Working', 'unread': 'Finished'}
+        return [(name_of(s), f"{words.get(lamp_of(s, self.unread(s)), 'Idle')} · {repo}", lamp_of(s, self.unread(s)),
+                 lambda s=s: self.go_chat(s)) for s, repo in self.every_chat()]
 
     def toggle_term(self, key):
         child = self.stack.get_visible_child()
@@ -1728,41 +2052,6 @@ class Window(Adw.ApplicationWindow):
                 page.chat.grab_focus()
         self.ask('Rename chat', 'Rename', 'Name', done, text=s.get('name') or '')
 
-    def pick_worktree_repo(self):
-        def start(path):
-            root = repo_root(path)
-            # only a main checkout: its .git is a folder (a worktree's is a file, a plain folder has none)
-            if not os.path.isdir(os.path.join(root, '.git')):
-                self.toast(f'{os.path.basename(path)} is not a git repo\'s main checkout')
-                return
-            self.new_worktree(root)
-        self.pick_folder('New worktree of the repo in…', start)
-
-    def new_worktree(self, root):
-        """A worktree in .claude/worktrees/NAME (where `claude --worktree` puts them) on branch NAME: the existing
-        branch, else a new one from origin's default branch. What git ignores is linked in before Claude starts,
-        so the chat gets the repo's .claude/ settings, CLAUDE.md files, config overrides and node_modules."""
-        def start(name):
-            name = name or 'wt-' + uuid.uuid4().hex[:6]
-            path = os.path.join(root, '.claude', 'worktrees', name)
-            git = ['git', '-C', root]
-            if subprocess.run([*git, 'rev-parse', '--verify', '--quiet', f'refs/heads/{name}'], capture_output=True).returncode == 0:
-                add = [*git, 'worktree', 'add', path, name]
-            elif subprocess.run([*git, 'rev-parse', '--verify', '--quiet', 'HEAD'], capture_output=True).returncode:
-                add = [*git, 'worktree', 'add', '--orphan', '-b', name, path]  # a repo with no commits yet
-            else:
-                # ponytail: no fetch first, so the base is origin's default branch as of the last fetch
-                base = subprocess.run([*git, 'symbolic-ref', '--short', 'refs/remotes/origin/HEAD'],
-                                      capture_output=True, text=True).stdout.strip() or 'HEAD'
-                add = [*git, 'worktree', 'add', '--no-track', '-b', name, path, base]
-            r = subprocess.run(add, capture_output=True, text=True)
-            if r.returncode:
-                self.toast((r.stderr.strip().splitlines() or ['git worktree add failed'])[-1].removeprefix('fatal: '))
-                return
-            link_ignored(root, path)
-            self.new_chat(cwd=path, args=f'--name {shlex.quote(name)}')
-        self.ask(f'New worktree of {os.path.basename(root)}', 'Open', 'Name or existing branch (empty: a random name)', start)
-
     def delete_worktrees(self, roots):
         """Close the worktrees' chats, then remove them; one with uncommitted or untracked files is skipped."""
         chats = {root: ss for root, ss in self.repos if root in roots}
@@ -1807,7 +2096,7 @@ class Window(Adw.ApplicationWindow):
             if os.path.isdir(root):  # else Claude removed it itself on exit
                 r = subprocess.run(['git', '-C', main, 'worktree', 'remove', root], capture_output=True, text=True)
                 if r.returncode:
-                    failed.append((r.stderr.strip().splitlines() or ['git worktree remove failed'])[-1].removeprefix('fatal: '))
+                    failed.append(git_error(r, 'git worktree remove failed'))
                     continue
             subprocess.run(['git', '-C', main, 'worktree', 'prune'], capture_output=True)
             if drop_branches and branch:  # -D: a squash-merged branch is not an ancestor of master
@@ -1831,8 +2120,6 @@ class Window(Adw.ApplicationWindow):
 
     def check_updates(self, manual=False):
         """git fetch, then count the commits on the remote that this checkout doesn't have."""
-        self.btn_update.set_sensitive(False)
-
         def work():
             fetch = subprocess.run(['git', '-C', REPO, 'fetch', '-q'], capture_output=True, text=True)
             count = subprocess.run(['git', '-C', REPO, 'rev-list', '--count', 'HEAD..@{u}'], capture_output=True, text=True)
@@ -1840,17 +2127,14 @@ class Window(Adw.ApplicationWindow):
                           int(count.stdout.strip() or 0))
 
         def done(failed, error, behind):
-            self.btn_update.set_sensitive(True)
             if failed:
                 if manual:
                     self.toast(f'Update check failed: {error.splitlines()[-1] if error else "git error"}')
                 return
-            self.behind = behind
-            self.btn_update.set_icon_name('software-update-available-symbolic' if behind else 'view-refresh-symbolic')
-            self.btn_update.set_tooltip_text(f'Update and install ({behind} new commit(s))' if behind else 'Check for updates')
-            (self.btn_update.add_css_class if behind else self.btn_update.remove_css_class)('suggested-action')
-            if manual and not behind:
-                self.toast('CCC is up to date')
+            self.btn_update.set_visible(bool(behind))
+            self.btn_update.set_tooltip_text(f'Update and install ({behind} new commit(s))')
+            if manual:
+                self.toast(f'{behind} new commit(s): the button in the header installs them' if behind else 'CCC is up to date')
         threading.Thread(target=work, daemon=True).start()
 
     def update(self):
@@ -1868,6 +2152,7 @@ class Window(Adw.ApplicationWindow):
 
         def failed(error):
             self.toast(f'Update failed: {error}')
+            self.btn_update.set_sensitive(True)
             self.check_updates()
 
         def restart():
@@ -1951,14 +2236,26 @@ class Window(Adw.ApplicationWindow):
 
     def draw_title(self):
         child = self.stack.get_visible_child()
+        pr = None
         if self.act:
-            title, cwd = name_of(self.act), self.act['cwd']
+            title, cwd, root = name_of(self.act), self.act['cwd'], repo_root(self.act['cwd'])
+            main, pr = main_checkout(root), self.prs.get(root)
+            branch = self.branches.get(root) or (_heads.get(main) if root == main else os.path.basename(root))
+            place = f'{os.path.basename(main)} › {branch}' if branch else cwd.replace(HOME, '~', 1)
         elif isinstance(child, Page):
-            title, cwd = 'New chat', child.cwd
+            title, cwd, place = 'New chat', child.cwd, child.cwd.replace(HOME, '~', 1)
         else:
-            title, cwd = 'CCC', ''
+            title, cwd, place = 'CCC', '', ''
         self.title.set_title(title)
-        self.title.set_subtitle(cwd.replace(HOME, '~', 1))
+        self.title.set_subtitle(place)
+        self.title.set_tooltip_text(cwd)
+        self.chip.set_visible(bool(pr))
+        if pr:
+            text, style = pr_chip(pr)
+            self.chip.url = pr['url']
+            self.chip.state.set_label(text.replace('…', 'running'))
+            self.chip.state.set_css_classes([style])
+            self.chip.set_tooltip_text(f"Open the pull request\n{pr['url']}")
         self.set_title(f'{title} — CCC' if title != 'CCC' else 'CCC')
 
     def set_order(self, action, value):
@@ -1989,6 +2286,10 @@ class Window(Adw.ApplicationWindow):
         text, folded = self.filter.get_text().strip(), set(self.state.get('collapsed', []))
         for group, count in chip_counts(self.repos, text).items():
             self.chips[group].set_label(str(count))
+        waiting = chip_counts(self.repos)['waiting']
+        self.btn_waiting.set_visible(waiting > 0)
+        self.need_count.set_label(str(waiting))
+        self.need_words.set_label('needs you' if waiting == 1 else 'need you')
         self.nothing.set_label('No chats match' if self.repos else 'No Claude chats running')
         self.show_all.set_visible(bool(self.repos))
         old, self.rows = self.rows, {}
@@ -2024,7 +2325,7 @@ class Window(Adw.ApplicationWindow):
         row.face, row.root, row.more, row.arrow, row.merged = None, what, None, None, []
         name = {'needs': 'Needs you', 'merged': ''}.get(kind, os.path.basename(what) or what)
         if kind == 'bare':
-            row.go = lambda: self.new_named_chat(cwd=what)
+            row.go = lambda: self.new_dialog(what)
             box.set_margin_start(22)
             row.set_tooltip_text(f'{what}\nNo chat here: click to start one')
         else:
@@ -2039,9 +2340,9 @@ class Window(Adw.ApplicationWindow):
         for w in (row.name, row.count, row.chip):
             box.append(w)
         if kind == 'repo':
-            buttons = [('list-add-symbolic', f'New chat in {name}', lambda: self.new_named_chat(cwd=what))]
+            buttons = [('list-add-symbolic', f'New chat in {name}', lambda: self.new_dialog(what, 'main'))]
             if os.path.isdir(os.path.join(what, '.git')):
-                buttons.append(('folder-new-symbolic', f'New chat in a new worktree of {name}', lambda: self.new_worktree(what)))
+                buttons.append(('folder-new-symbolic', f'New chat in a new worktree of {name}', lambda: self.new_dialog(what, 'tree')))
             for icon, tip, fn in buttons:
                 button = flat_button(icon, tip, fn)
                 button.add_css_class('ccc-more')
@@ -2168,7 +2469,7 @@ class Window(Adw.ApplicationWindow):
         s, root = getattr(row, 'session', None), row.root
         if s:
             item('Rename', 'Alt+R', lambda: self.rename(row.session))
-        item('New chat here', 'Alt+N', lambda: self.new_named_chat(cwd=s['cwd'] if s else root))
+        item('New chat here', 'Alt+N', lambda: self.new_dialog(s['cwd'] if s else root))
         if pr := self.prs.get(root):
             item('Open pull request', '', lambda: open_uri(pr['url']))
         if s:
@@ -2348,8 +2649,17 @@ class App(Adw.Application):
             .ccc-menu .ccc-stages { padding: 5px 10px 7px 10px; }
             .ccc-menu .ccc-stages button { padding: 2px 8px; min-width: 0; }
             .ccc-sub { opacity: 0.8; }
+            .ccc-plain { font-weight: normal; }
+            button.ccc-need { background: #f5c211; color: #241f00; border-radius: 99px; padding: 0 14px; min-height: 30px; }
+            button.ccc-need:hover { background: #f8d048; }
+            button.ccc-pr { border-radius: 99px; padding: 0 10px; min-height: 26px; font-size: 0.86em; font-weight: normal; }
+            .ccc-message { border: 1px solid alpha(currentColor, 0.3); border-radius: 8px; }
+            .ccc-message textview, .ccc-message text { background: transparent; }
+            .ccc-pills flowboxchild { padding: 0; }
+            .ccc-goto { padding: 0 8px; min-height: 38px; }
             /* a chat's status; never the theme accent, which can be orange */
             .ccc-lamp { min-width: 12px; min-height: 12px; border-radius: 99px; }
+            .ccc-lamp.none { background: none; }
             .ccc-lamp.waiting { background: mix(#f5c211, @window_fg_color, 0.3); }
             .ccc-lamp.unread { background: mix(#3584e4, @window_fg_color, 0.2); }
             .ccc-lamp.busy { min-width: 6px; min-height: 6px; border: 3px solid mix(#3584e4, @window_fg_color, 0.2); }

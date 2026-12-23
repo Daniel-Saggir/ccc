@@ -40,11 +40,15 @@ Open CCC from the app grid, or run `ccc-app`.
 - **Status:** an amber dot marks a chat that needs you, a thick blue ring one that is working, a solid blue
   dot one that finished and that you haven't opened since, and a thin gray ring an idle one (dashed: a
   background chat; with a center dot: a chat running outside CCC).
-- **Named chats:** every new chat asks for a name (empty = none). Alt+R or ⋮ renames it.
+- **New chat:** pick the repo and where the chat works (the current folder, the main checkout or a new
+  worktree), a name (empty = none) and, if you like, a first message. Alt+R or ⋮ renames a chat.
+- **Go to… (Alt+K):** type part of a chat's name, its repo or an action, then Enter.
+- **N need you**, in the header, or Alt+W: the next chat that waits for you. The chip next to the chat's name
+  opens its pull request.
 - **Stages:** ⋮ on a chat marks its ticket Local (blue), QA on stage 0–11 (orange), Review (purple)
   or Prod (green), shown as a colored dot and a label on the chat.
 - **Worktrees:**
-  - The folder icon on a repo (or *New worktree in folder…*) creates
+  - *New worktree* in the New chat window (the folder icon on a repo opens it that way) creates
     `.claude/worktrees/<name>` on branch `<name>` (the existing branch, else a new one
     from `origin/master`). Before Claude starts, it links in what git ignores in the main
     checkout (`.claude/`, `CLAUDE.md` files, config overrides, `.env`, `node_modules`),
@@ -63,7 +67,7 @@ Open CCC from the app grid, or run `ccc-app`.
 
 ### New worktree
 
-The folder icon on a repo asks for a name, then creates the worktree and opens a chat in it.
+*New worktree* asks for a name, then creates the worktree and opens a chat in it.
 
 ![The new-worktree dialog](images/new-worktree.png)
 
@@ -78,7 +82,9 @@ A chat that leads an agent team shows its teammates live on the right, next to t
 | Keys | Action |
 | --- | --- |
 | Alt+↑ / Alt+↓ | previous / next chat shown in Projects (sorted, filtered and folded as you see it) |
-| Alt+N | new chat (same folder) |
+| Alt+W | next chat that needs you |
+| Alt+K | go to a chat or action |
+| Alt+N | new chat (Ctrl+Enter in its window: start) |
 | Alt+O | resume a past chat |
 | Alt+X | close the chat |
 | Alt+R | rename the chat |
