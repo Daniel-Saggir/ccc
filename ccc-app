@@ -20,6 +20,10 @@ import gi
 gi.require_version('Gtk', '4.0')
 gi.require_version('Adw', '1')
 gi.require_version('Vte', '3.91')
+try:
+    import pygments.lexers
+except ImportError:
+    pygments = None  # the diffs are shown without code colors
 from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango, Vte  # noqa: E402
 
 HOME = os.path.expanduser('~')
@@ -1106,17 +1110,72 @@ def scrolled(child):
     return Gtk.ScrolledWindow(child=child, vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
 
 
+# VS Code's Dark+ colors, by pygments token
+CODE = {'Comment': '#6a9955', 'Keyword': '#c586c0', 'Keyword.Declaration': '#569cd6', 'Keyword.Constant': '#569cd6',
+        'Keyword.Type': '#4ec9b0', 'Literal.String': '#ce9178', 'Literal.String.Regex': '#d16969', 'Literal.Number': '#b5cea8',
+        'Literal.Date': '#ce9178', 'Name': '#9cdcfe', 'Name.Function': '#dcdcaa', 'Name.Class': '#4ec9b0', 'Name.Decorator': '#dcdcaa',
+        'Name.Tag': '#569cd6', 'Name.Constant': '#4fc1ff'}
+BLUE = {'def', 'class', 'function', 'const', 'let', 'var', 'new', 'typeof', 'interface', 'type', 'enum', 'this', 'async', 'lambda',
+        'extends', 'implements', 'public', 'private', 'protected', 'static', 'readonly', 'true', 'false', 'null', 'undefined'}
+
+
+def code_colors(path, lines):
+    """[(index of a diff line, from, to, color)] for the code in a file's diff. The old and the new side of each hunk are
+    read on their own, so a comment or string over several lines is right in both."""
+    path = re.sub(r'x$', '', path) if path.endswith(('.tsx', '.jsx')) else path
+    try:
+        lexer = pygments.lexers.get_lexer_for_filename(os.path.basename(path))
+    except (AttributeError, ValueError):  # no pygments, or a kind of file it doesn't know (its ClassNotFound)
+        return []
+    found, hunks = [], []
+    for i, line in enumerate(lines):
+        if line.startswith('@@'):
+            hunks.append([])
+        elif hunks and line[:1] in ('+', '-', ' ') and len(line) <= 1000:
+            hunks[-1].append((i, line))
+    for hunk in hunks:
+        for side in '+-':
+            shown = [(i, line[1:]) for i, line in hunk if line[0] in (side, ' ')]
+            mine = {i for i, line in hunk if line[0] == side or side == '+'}  # a line both sides have is colored once
+            text, row, start = '\n'.join(line for _, line in shown), 0, 0
+            for at, kind, value in lexer.get_tokens_unprocessed(text):
+                name, color = str(kind).removeprefix('Token.'), None
+                if name.startswith('Name') and value[:1] != '"':
+                    if value in BLUE:
+                        name = 'Keyword.Declaration'
+                    elif name in ('Name', 'Name.Other') and text[at + len(value):at + len(value) + 1] == '(':
+                        name = 'Name.Function'
+                    elif name in ('Name', 'Name.Other') and value[:1].isupper():
+                        name = 'Name.Class'
+                elif name.startswith('Name'):
+                    name = 'Name'  # a key in JSON
+                elif name.startswith('Keyword') and value in BLUE:
+                    name = 'Keyword.Declaration'
+                while name and not color:
+                    color, name = CODE.get(name), name.rpartition('.')[0]
+                for part in value.split('\n') if color else ():
+                    while row < len(shown) - 1 and at > start + len(shown[row][1]):
+                        start, row = start + len(shown[row][1]) + 1, row + 1
+                    if part.strip() and shown[row][0] in mine:
+                        found.append((shown[row][0], at - start + 1, at - start + 1 + len(part), color))  # + 1: the diff's own + or -
+                    at += len(part) + 1
+    return found
+
+
 def diff_view(f, cards, pick):
     """A file's diff. cards: {index of a line: [widgets to show under it]}, None = under the last one.
     pick(index) runs on a click on a line, or Enter on it."""
     buf = Gtk.TextBuffer()
-    for tag, color, back in (('add', '#8ff0a4', '#1f3a29'), ('del', '#ffa39b', '#452726'), ('hunk', '#99c1f1', None)):
-        buf.create_tag(tag, foreground=color, paragraph_background=back)
-    buf.create_tag('here', paragraph_background='#48484e')
+    for tag, back in (('add', '#373d29'), ('del', '#4b1818')):  # VS Code's, on its #1e1e1e
+        buf.create_tag(tag, paragraph_background=back)
+    for tag, color in (('hunk', '#99c1f1'), ('add sign', '#8ff0a4'), ('del sign', '#ffa39b'), *((color, color) for color in set(CODE.values()))):
+        buf.create_tag(tag, foreground=color)
+    buf.create_tag('here', paragraph_background='#3a3d41')
     view = Gtk.TextView(buffer=buf, editable=False, accepts_tab=False, css_classes=['ccc-diff'],
                         left_margin=8, right_margin=8, top_margin=4, bottom_margin=12)
     view.set_cursor_from_name('pointer')
     view.at = []  # the diff line each line of the text shows, None for a card
+    starts = {}  # where each diff line starts in the text
 
     def put(at, line, tag=None):
         if view.at:
@@ -1132,9 +1191,14 @@ def diff_view(f, cards, pick):
             put(None, '')
             view.add_child_at_anchor(card, buf.create_child_anchor(buf.get_end_iter()))
     for i, line in enumerate(f['lines']):
-        put(i, line if len(line) <= 1000 else line[:1000] + ' … (cut)',
-            {'+': 'add', '-': 'del', '@': 'hunk'}.get(line[:1]))
+        starts[i] = buf.get_char_count() + bool(view.at)
+        tag = {'+': 'add', '-': 'del', '@': 'hunk'}.get(line[:1])
+        put(i, line if len(line) <= 1000 else line[:1000] + ' … (cut)', tag)
+        if tag in ('add', 'del'):
+            buf.apply_tag_by_name(f'{tag} sign', buf.get_iter_at_offset(starts[i]), buf.get_iter_at_offset(starts[i] + 1))
         attach(i)
+    for i, a, b, color in code_colors(f['path'], f['lines']):
+        buf.apply_tag_by_name(color, buf.get_iter_at_offset(starts[i] + a), buf.get_iter_at_offset(starts[i] + b))
     if not f['lines']:
         put(None, '(no text to show: empty, binary or only renamed)')
     if f['more']:

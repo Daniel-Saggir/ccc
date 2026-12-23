@@ -189,6 +189,20 @@ def test_by_service():
     assert paths() == []
 
 
+def test_code_colors():
+    """Every colored piece must be the right text at the right place: the offsets go straight into the text view."""
+    if not ccc.pygments:
+        return
+    lines = ['@@ -1,4 +1,5 @@ x', ' /* old', '-gone */ const a = 1;', '+still', '+*/ const total = await getAll("x é👍");', ' // end', '@@ -9 +9 @@', '+return Foo;']
+    got = {(i, lines[i][a:b]): color for i, a, b, color in ccc.code_colors('api/a.tsx', lines)}
+    blue, purple, green, text, call = '#569cd6', '#c586c0', '#6a9955', '#ce9178', '#dcdcaa'
+    assert got[1, '/* old'] == got[2, 'gone */'] == got[3, 'still'] == got[4, '*/'] == got[5, '// end'] == green, got
+    assert got[2, 'const'] == got[4, 'const'] == blue and got[4, 'await'] == got[7, 'return'] == purple
+    assert got[4, 'getAll'] == call and got[4, 'total'] == '#9cdcfe' and got[7, 'Foo'] == '#4ec9b0'
+    assert any(i == 4 and 'x é👍' in piece and color == text for (i, piece), color in got.items())
+    assert ccc.code_colors('no.suchkind', lines) == ccc.code_colors('a.ts', []) == []
+
+
 def test_notes():
     lines = ['@@ -10,4 +20,5 @@ def f():', ' a', '-old', '+new', '+x', ' b', '\\ No newline at end of file', '@@ -50 +61,2 @@', ' z', '+x']
     assert [ccc.line_number(lines, i) for i in (1, 2, 3, 4, 5, 8, 9)] == [20, 11, 21, 22, 23, 61, 62]  # a removed line: its old number
