@@ -251,7 +251,7 @@ def test_one_click():
     for option in ('Yes', 'No', 'No, and tell Claude what to do differently', 'Yes, manually approve edits', 'Red\nwarm'):
         assert ccc.one_click(option), option
     for option in ("Yes, and don't ask again for example.com", 'Yes, and switch to accept edits (auto-approve file edits) for this session (shift+tab)',
-                   'Yes, and use auto mode', 'Yes, and\nswitch to auto mode', 'Type something else', 'Tell Claude what to change\nshift+tab to approve'):
+                   'Yes, and use auto mode', 'Yes, and\nswitch to auto mode', 'Yes, and something new', 'Type something else', 'Tell Claude what to change\nshift+tab to approve'):
         assert not ccc.one_click(option), option
 
 
