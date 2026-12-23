@@ -33,7 +33,7 @@ CONTROL = f"{os.environ.get('XDG_RUNTIME_DIR', '/tmp')}/{PREFIX}control.sock"  #
 VIEW = 'ccc-view-'  # grouped tmux sessions the Teammates pane looks through
 SHELL = os.environ.get('SHELL', '/bin/bash')
 STAGES = {'local': 'Local', 'qa': 'QA', 'review': 'Code Review', 'prod': 'Prod'}  # colors: .ccc-stage-* in the CSS
-HELP = '''Alt+↑ / Alt+↓   previous / next chat
+HELP = '''Alt+↑ / Alt+↓   previous / next chat shown in Projects
 Alt+N   new chat (same folder)
 Alt+O   resume a past chat
 Alt+X   close the chat
@@ -338,6 +338,14 @@ def arrange(repos, finished, sort, show, finished_last, text):
     groups = [(root, ss) for root, ss in groups if ss]
     return sorted(groups, key=lambda g: (finished_last and g[0] in finished,
                                          os.path.basename(g[0]).lower() if sort == 'name' else key(g[1][0])))
+
+
+def neighbour(ids, current, d):
+    """The id one step up (d=-1) or down (d=1) from current, around the ends. From a chat that isn't listed
+    (filtered out or folded away): down is the first one, up the last."""
+    if current in ids:
+        return ids[(ids.index(current) + d) % len(ids)]
+    return ids[0 if d > 0 else -1] if ids else None
 
 
 # ---------- tmux sessions that hold the chats ----------
@@ -1508,14 +1516,15 @@ class Window(Adw.ApplicationWindow):
         dialog.select_folder(self, None, done)
 
     def ring(self):
-        return [s for _, ss in self.repos for s in ss if s['slot'] or s['pane'] or s.get('kind') == 'bg']
+        """The chats that can be opened, read off the Projects rows: their sort, filter and folding apply."""
+        shown = [row.session for row in self.projects.observe_children() if hasattr(row, 'session')]
+        return {s['sessionId']: s for s in shown if s['slot'] or s['pane'] or s.get('kind') == 'bg'}
 
     def step(self, d):
         ring = self.ring()
-        if ring:
-            ids = [s['sessionId'] for s in ring]
-            i = ids.index(self.act['sessionId']) if self.act and self.act['sessionId'] in ids else -1
-            self.open_session(ring[(i + d) % len(ring)])
+        sid = neighbour(list(ring), self.act and self.act['sessionId'], d)
+        if sid:
+            self.open_session(ring[sid])
 
     def toggle_term(self, key):
         child = self.stack.get_visible_child()
@@ -1543,7 +1552,7 @@ class Window(Adw.ApplicationWindow):
         dialog.add_response('cancel', 'Cancel')
         dialog.add_response('close', 'Close')
         dialog.set_response_appearance('close', Adw.ResponseAppearance.DESTRUCTIVE)
-        dialog.set_default_response('close')
+        dialog.set_default_response('cancel')
         dialog.set_close_response('cancel')
         dialog.connect('response', lambda _, r: r == 'close' and self.do_close(s))
         dialog.present(self)
@@ -1922,8 +1931,11 @@ class Window(Adw.ApplicationWindow):
                 pick = Gtk.MenuButton(menu_model=menu, valign=Gtk.Align.CENTER, tooltip_text='Stage')
                 base = (stage or '').rstrip('0123456789')
                 if base in STAGES:
-                    pick.set_label(STAGES[base] + (f' · {stage[len(base):]}' if stage != base else ''))
-                    pick.set_css_classes(['ccc-stage', f'ccc-stage-{base}'])
+                    tag = Gtk.Box(spacing=5)
+                    tag.append(Gtk.Box(valign=Gtk.Align.CENTER, css_classes=['ccc-dot']))
+                    tag.append(label(STAGES[base] + (f' · {stage[len(base):]}' if stage != base else '')))
+                    pick.set_child(tag)
+                    pick.set_css_classes(['flat', 'ccc-stage', f'ccc-stage-{base}'])
                 else:
                     pick.set_icon_name('emoji-flags-symbolic')
                     pick.set_css_classes(['flat', 'circular'])
@@ -2068,12 +2080,13 @@ class App(Adw.Application):
             .ccc-tab:hover { background: alpha(currentColor, 0.07); }
             .ccc-tab.active { background: alpha(currentColor, 0.15); }
             .ccc-tab button { min-height: 20px; min-width: 20px; padding: 0; }
-            menubutton.ccc-stage > button { min-height: 20px; padding: 0 8px; border-radius: 99px;
-                                            font-size: 0.8em; font-weight: bold; }
-            .ccc-stage-local > button { color: #3584e4; background: alpha(#3584e4, 0.18); }
-            .ccc-stage-qa > button { color: #e66100; background: alpha(#e66100, 0.18); }
-            .ccc-stage-review > button { color: #9141ac; background: alpha(#9141ac, 0.2); }
-            .ccc-stage-prod > button { color: #26a269; background: alpha(#26a269, 0.18); }
+            menubutton.ccc-stage > button { min-height: 20px; padding: 0 8px; font-size: 0.8em; font-weight: normal; }
+            /* mixed with the text color: lighter dots in the dark theme, darker ones in the light theme */
+            .ccc-dot { min-width: 7px; min-height: 7px; border-radius: 99px; }
+            .ccc-stage-local .ccc-dot { background: mix(#3584e4, @window_fg_color, 0.4); }
+            .ccc-stage-qa .ccc-dot { background: mix(#e66100, @window_fg_color, 0.4); }
+            .ccc-stage-review .ccc-dot { background: mix(#9141ac, @window_fg_color, 0.4); }
+            .ccc-stage-prod .ccc-dot { background: mix(#26a269, @window_fg_color, 0.4); }
             .ccc-find { margin-top: 6px; padding: 4px; border-radius: 10px; background: @popover_bg_color;
                         box-shadow: 0 2px 8px alpha(black, 0.4); }
         ''')

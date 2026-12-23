@@ -33,7 +33,7 @@ Open CCC from the app grid, or run `ccc-app`.
   waiting for you. Sort and filter from the menu at the top of the pane.
 - **Named chats:** every new chat asks for a name (empty = none). ✎ on a chat renames it.
 - **Stages:** the flag on a chat marks its ticket Local (blue), QA on stage 0–11 (orange), Code Review
-  (purple) or Prod (green), shown as a pill on the chat.
+  (purple) or Prod (green), shown as a colored dot and a label on the chat.
 - **Worktrees:**
   - The folder icon on a repo (or *New worktree in folder…*) creates
     `.claude/worktrees/<name>` on branch `<name>` (the existing branch, else a new one
@@ -68,7 +68,7 @@ A chat that leads an agent team shows its teammates live on the right, next to t
 
 | Keys | Action |
 | --- | --- |
-| Alt+↑ / Alt+↓ | previous / next chat |
+| Alt+↑ / Alt+↓ | previous / next chat shown in Projects (sorted, filtered and folded as you see it) |
 | Alt+N | new chat (same folder) |
 | Alt+O | resume a past chat |
 | Alt+X | close the chat |
