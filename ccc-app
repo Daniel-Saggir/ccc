@@ -3121,10 +3121,10 @@ class Window(Adw.ApplicationWindow):
                 self.fill_chat(card, *face)
                 card.tags.set_visible(any(face[3:7]))  # status, CI, changed files, stage
             main, branch = main_checkout(root), self.branch_of(root)
-            tree = '' if root == main else os.path.basename(root)
-            card.place.set_label(f'{os.path.basename(main)} › {tree}')
-            card.master.set_visible(root == main)
-            card.branch.set_label(f'on {branch}' if branch not in ('', tree, *([] if tree else ['master', 'main'])) else '')
+            card.repo.set_label(os.path.basename(main))
+            card.tree.set_label('master' if root == main else os.path.basename(root))
+            card.tree.set_css_classes(['ccc-master'] if root == main else [])
+            card.branch.set_label(branch or '–')
             card.foot.set_visible(asks)
             output, asked = self.outputs.get(s['pid'], ('', None))
             asked = asked if asks else None
@@ -3167,16 +3167,20 @@ class Window(Adw.ApplicationWindow):
         line, box = card.get_child(), Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         card.set_child(None)
         card.tip = line  # on the whole card it would cover the answers
-        card.place = label('', 'caption', 'ccc-sub', ellipsize=Pango.EllipsizeMode.MIDDLE)  # its repo, worktree and branch
         top = card.name.get_parent()
         line.remove(card.lamp)
         top.prepend(card.lamp)
         text = top.get_parent()
         text.remove(card.tags)
-        place = Gtk.Box(spacing=6)
-        card.master, card.branch = label('master', 'caption', 'ccc-master'), label('', 'caption', 'ccc-sub', ellipsize=Pango.EllipsizeMode.END)
-        for w in (card.place, card.master, card.branch):
-            place.append(w)
+        top.add_css_class('ccc-card-top')
+        place = Gtk.Box(spacing=12, homogeneous=True, margin_top=10)  # the same columns on every card
+        card.repo, card.tree, card.branch = (label('', ellipsize=Pango.EllipsizeMode.END, halign=Gtk.Align.START) for _ in range(3))
+        for key, value in (('Repo', card.repo), ('Worktree', card.tree), ('Branch', card.branch)):
+            part = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            part.append(label(key, 'caption', 'ccc-sub'))
+            part.append(value)
+            place.append(part)
+        place.add_css_class('ccc-place')
         text.append(place)
         card.tags.add_css_class('ccc-tags')
         card.tags.reorder_child_after(card.where, card.files)  # the status at the right end
@@ -3710,6 +3714,8 @@ class App(Adw.Application):
             .ccc-board row.ccc-chat.ccc-waiting { border-color: alpha(#f5c211, 0.45);
                 background: linear-gradient(to bottom, alpha(#f5c211, 0.14), alpha(#f5c211, 0.04)), @card_bg_color; }
             .ccc-board row.ccc-chat.ccc-waiting:hover { border-color: alpha(#f5c211, 0.8); }
+            .ccc-card-top > .body, .ccc-card-top > .heading { font-size: 1.2em; font-weight: bold; }
+            .ccc-place { border-bottom: 1px solid alpha(currentColor, 0.1); padding-bottom: 10px; }
             .ccc-reply { opacity: 0.88; line-height: 1.25; }
             /* a card's stage, CI and changed files; the last one is its status, in plain words */
             .ccc-tags > :not(:last-child) { border-radius: 99px; padding: 2px 9px; }
