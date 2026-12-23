@@ -3398,7 +3398,6 @@ class App(Adw.Application):
             .ccc-board row.ccc-chat:not(.ccc-waiting) { background: alpha(currentColor, 0.08); }
             .ccc-board row.ccc-chat:not(.ccc-waiting):hover { background: alpha(currentColor, 0.12); }
             .ccc-board row.ccc-waiting:hover { background: alpha(#f5c211, 0.22); }
-            .ccc-board .success { color: mix(@success_color, @window_fg_color, 0.2); }  /* the cards are darker than the rows */
             .ccc-output { background: #1d1d20; color: #dededf; border-radius: 8px; padding: 8px 12px; }
             .ccc-open-chat { min-height: 24px; }
             .ccc-answer { min-height: 24px; padding: 4px 12px; font-weight: normal; }
