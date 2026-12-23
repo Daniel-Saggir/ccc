@@ -1832,7 +1832,7 @@ class Window(Adw.ApplicationWindow):
                     s = waiting[sid]
                     note = Gio.Notification.new(f'{name_of(s)} is waiting for you')
                     note.set_body(s.get('waitingFor') or os.path.basename(repo_root(s['cwd'])))
-                    note.set_default_action_and_target_value('app.show-chat', GLib.Variant('s', sid))
+                    note.set_default_action_and_target('app.show-chat', GLib.Variant('s', sid))
                     app.send_notification(sid, note)
             for sid in self.waiting - waiting.keys():
                 app.withdraw_notification(sid)
