@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import types
 
 sys.dont_write_bytecode = True
 path = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'ccc-app')
@@ -192,6 +193,19 @@ def test_notes():
         'Review notes:\n  src/a.py:11, removed line "old"\n    why?\n  src/a.py, "gone"\n    two')
     assert ccc.quoted('+' + 'y' * 300) == '"' + 'y' * 200 + '…"'
     assert ccc.clean('a\tb\r\x1b[201~c\x03\x9b\nd é') == 'a   b[201~c\nd é'  # nothing can end the paste or press a key
+
+
+def test_notes_of_the_shown_chat():
+    a, b = {'sessionId': 'a'}, {'sessionId': 'b'}
+    one, two = {'sid': 'a'}, {'sid': 'b'}
+    win = types.SimpleNamespace(act=b, changed=a, editing=None, state={'notes': {'a': [one], 'b': [two]}})
+    assert ccc.Window.notes(win) == [one]  # b was just opened, but the changes shown are still a's
+    win.editing = {'sid': 'b'}
+    assert ccc.Window.notes(win) == [one]
+    win.editing = {'sid': 'a', 'text': ''}
+    assert ccc.Window.notes(win) == [one, win.editing]
+    win.changed = None
+    assert ccc.Window.notes(win) == []
 
 
 def test_has_draft():
