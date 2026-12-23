@@ -1794,6 +1794,7 @@ class Window(Adw.ApplicationWindow):
         self.viewer, self.open_files, self.busy, self.again = None, set(), False, False
         # the drawn files of Changes by path; what work() last found; the note being written, its text so far and its field
         self.files, self.changes, self.diff_of, self.diff_sig = {}, None, None, None
+        self.changed = None  # the chat the changes are of; just after a switch that isn't self.act yet
         self.editing, self.draft, self.entry = None, '', None
         self.misses = 0
         self.rows, self.order = {}, []  # the Projects rows by (pid, session id) or (kind, folder); their keys as last sorted
@@ -2692,7 +2693,7 @@ class Window(Adw.ApplicationWindow):
                 self.outputs.update(outputs)
                 self.draw_board()
             else:
-                self.changes = changes
+                self.changes, self.changed = changes, act
                 self.draw_diff()
             self.draw_team(view)
             self.draw_projects()
@@ -3142,7 +3143,7 @@ class Window(Adw.ApplicationWindow):
     def draw_diff(self):
         """Changes, as work() last found it. A file that didn't change keeps its widgets."""
         files, commit, base = self.changes or ([], None, '')
-        sid = self.act and self.act['sessionId']
+        sid = self.changed and self.changed['sessionId']
         notes = self.notes()
         sig = sid, self.changes, self.whole.get_active(), [(dict(n), n is self.editing) for n in notes]
         if sig == self.diff_sig:
@@ -3164,7 +3165,7 @@ class Window(Adw.ApplicationWindow):
         whole = commit and self.whole.get_active()
         self.diff_text.set_label(
             f'{len(files) - MAX_FILES:,} more files aren’t shown' if len(files) > MAX_FILES else '' if files else
-            'No chat open' if not self.act else '' if not self.changes else
+            'No chat open' if not self.changed else '' if not self.changes else
             f'No changes since {base}' if whole else
             'Nothing uncommitted.' + (' Switch to the whole branch to see its commits.' if commit else ''))
         self.diff_text.set_visible(bool(self.diff_text.get_label()))
@@ -3254,8 +3255,8 @@ class Window(Adw.ApplicationWindow):
             row.view.grab_focus()
 
     def notes(self):
-        """The notes of the open chat, with the one being written."""
-        sid = self.act and self.act['sessionId']
+        """The notes of the chat whose changes are shown, with the one being written."""
+        sid = self.changed and self.changed['sessionId']
         notes = self.state.get('notes', {}).get(sid, [])
         new = self.editing and self.editing['sid'] == sid and not any(n is self.editing for n in notes)
         return [*notes, self.editing] if new else notes
@@ -3264,7 +3265,7 @@ class Window(Adw.ApplicationWindow):
         self.finish_note(redraw=False)
         lines = row.f['lines']
         note = next((n for n in self.notes() if n['file'] == row.f['path'] and place_note(n, lines) == at), None)
-        self.edit_note(note or {'sid': self.act['sessionId'], 'file': row.f['path'], 'line': lines[at], 'at': at, 'text': ''})
+        self.edit_note(note or {'sid': self.changed['sessionId'], 'file': row.f['path'], 'line': lines[at], 'at': at, 'text': ''})
 
     def edit_note(self, note):
         self.finish_note(redraw=False)
@@ -3324,7 +3325,7 @@ class Window(Adw.ApplicationWindow):
 
     def send_notes(self):
         self.finish_note()
-        s = self.act
+        s = self.changed
         sid = s['sessionId']
         sent = [(note, note['text']) for note in self.state.get('notes', {}).get(sid, [])]
         what = f"{len(sent)} note{'s' if len(sent) > 1 else ''}"
