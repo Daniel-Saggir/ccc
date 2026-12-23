@@ -207,8 +207,9 @@ def branch_base(root, pr):
         commit = git('merge-base', f'refs/remotes/{base}', 'HEAD')
         if commit:
             return commit, base
-    return None, 'No base to compare with: ' + (' and '.join(f'{base} has no commit in common or isn’t here' for base in bases if base)
-                                               or 'origin has no default branch here (git remote set-head origin -a)')
+    return None, 'No base to compare with: ' + ' and '.join(
+        f'{base} has no commit in common or isn’t here' if base else
+        'origin has no default branch here (git remote set-head origin -a)' for base in bases)
 
 
 def new_file(root, path):
@@ -375,10 +376,12 @@ DIM = re.compile(r'\x1b\[(?:0;)?2m.*?(?=\x1b\[(?:0|22)?m|$)')  # not 38;5;2m, a 
 
 
 def input_box(screen):
-    """The lines in a chat's input box, from `tmux capture-pane -e`, without the grey suggestion. [] = no box found."""
+    """The lines in a chat's input box, from `tmux capture-pane -e`, without the grey suggestion. [] = no box there: a
+    question or a menu is open, whose own ❯ is further in."""
     lines = [re.sub(r'\x1b\[[\d;:]*m', '', DIM.sub('', line)).replace('\xa0', ' ').rstrip() for line in screen.splitlines()]
     rules = [i for i, line in enumerate(lines) if line.startswith('─')]
-    return lines[rules[-2] + 1:rules[-1]] if len(rules) > 1 else []
+    box = lines[rules[-2] + 1:rules[-1]] if len(rules) > 1 else []
+    return box if box and box[0].startswith(('❯', '!')) else []
 
 
 def has_draft(screen):
@@ -414,7 +417,10 @@ def say(s, text, draft_ok=True):
     if error:
         return error, False
     screen = tmux('capture-pane', '-p', '-e', '-t', pane)
-    if ''.join(input_box(screen)).startswith('!'):
+    box = input_box(screen)
+    if not box:
+        return 'a question or menu is open there', False
+    if box[0].startswith('!'):
         return 'its input box is in shell mode (!), which would run the text', False
     draft = has_draft(screen)
     if draft and not draft_ok:
@@ -431,6 +437,8 @@ def say(s, text, draft_ok=True):
         return None, True
     time.sleep(0.5)  # an Enter right behind a paste can count as part of it
     now, error = cannot_type(s)
+    if not error and not input_box(tmux('capture-pane', '-p', '-e', '-t', pane)):
+        error = 'a question or menu is open there'
     if error or now != pane:
         return f'the text is in the chat, but Enter wasn’t pressed: {error or "its terminal changed"}', False
     r = subprocess.run(['tmux', 'send-keys', '-t', pane, 'Enter'], capture_output=True, text=True)
@@ -1053,7 +1061,7 @@ def diff_view(f, cards, pick):
     buf = Gtk.TextBuffer()
     for tag, color, back in (('add', '#8ff0a4', '#1f3a29'), ('del', '#ffa39b', '#452726'), ('hunk', '#99c1f1', None)):
         buf.create_tag(tag, foreground=color, paragraph_background=back)
-    buf.create_tag('here', paragraph_background='#55555b')
+    buf.create_tag('here', paragraph_background='#48484e')
     view = Gtk.TextView(buffer=buf, editable=False, accepts_tab=False, css_classes=['ccc-diff'],
                         left_margin=8, right_margin=8, top_margin=4, bottom_margin=12)
     view.set_cursor_from_name('pointer')
@@ -2023,7 +2031,7 @@ class Window(Adw.ApplicationWindow):
         view.add_top_bar(header)
         self.set_content(view)
 
-        self.connect('close-request', self.save)
+        self.connect('close-request', lambda *_: self.finish_note(redraw=False) or self.save())  # a note still being written stays
         self.handles, self.handles_at, self.corner = [], 0.0, None
         drag = Gtk.GestureDrag(propagation_phase=Gtk.PropagationPhase.CAPTURE)
         drag.connect('drag-begin', self.corner_begin)
