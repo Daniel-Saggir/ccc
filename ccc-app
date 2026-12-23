@@ -2064,17 +2064,23 @@ class Window(Adw.ApplicationWindow):
 
     def place_right(self, *_):
         """Give the right pane its saved width once there is room for it. Until then it gets what fits next to a chat of
-        200 px; that width (self.fitted) isn't saved, but one the user drags it to is."""
+        400 px, which isn't saved (self.fitted); a width the user drags it to counts and is."""
         room, width, inner = self.inner.get_width(), self.state.get('right', 440), self.inner.props
-        if not self.fitted or room - inner.position == self.fitted:
-            at = min(max(room - width, 200, inner.min_position), inner.max_position)
+        if not self.chosen_right():
+            at = min(max(room - width, 400, inner.min_position), inner.max_position)
             self.inner.set_position(at)
             if self.fitted is None and 'split' not in self.state:
                 self.right.set_position(int(self.get_height() * 0.55))
             self.fitted = room - at
-        if self.fitted == width or room - inner.position != self.fitted:
+        if self.fitted == width or self.chosen_right():
             self.fitted = 0
             self.inner.disconnect_by_func(self.place_right)
+
+    def chosen_right(self):
+        """The right pane's width, or 0 while it is only what fits. The smallest one may be due to a small window."""
+        width, inner = self.inner.get_width() - self.inner.get_position(), self.inner.props
+        fits = self.fitted is None or self.fitted and (width == self.fitted or inner.position >= inner.max_position)
+        return 0 if fits else width
 
     def layout(self):
         self.left.set_visible(self.btn_projects.get_active())
@@ -2249,9 +2255,8 @@ class Window(Adw.ApplicationWindow):
         # what the board hides has no size
         if self.left.get_mapped():
             self.state['left'] = self.outer.get_position()
-        right = self.inner.get_width() - self.inner.get_position()
-        if self.side.get_mapped() and self.fitted is not None and right != self.fitted:
-            self.state['right'] = right
+        if self.side.get_mapped() and self.chosen_right():
+            self.state['right'] = self.chosen_right()
         if self.diff.get_mapped() and self.team.get_mapped():
             self.state['split'] = self.right.get_position()
         self.state['last'] = self.current_slot() or self.state.get('last')
