@@ -1447,9 +1447,9 @@ class Window(Adw.ApplicationWindow):
             if slot.startswith(PREFIX):
                 tmux(*slot_options(slot)[1:])  # chats started by an older CCC had the prefix off
                 self.pages[slot] = Page(self, slot, path or HOME)
-                self.stack.add_child(self.pages[slot])
-                if tabs.get(slot):
+                if tabs.get(slot):  # before the page is in the window, or a tab takes the focus and GTK moves it on when hidden
                     self.pages[slot].reopen(tabs[slot])
+                self.stack.add_child(self.pages[slot])
         last = self.pages.get(self.state.get('last')) or next(iter(self.pages.values()), None)
         if last:
             self.show_slot(last.slot, last.cwd)
@@ -1531,6 +1531,7 @@ class Window(Adw.ApplicationWindow):
         dialog.set_response_appearance('ok', Adw.ResponseAppearance.SUGGESTED)
         dialog.set_default_response('ok')
         dialog.set_close_response('cancel')
+        dialog.set_focus(entry)  # else the default button has it; this selects the text too
         dialog.connect('response', lambda _, response: response == 'ok' and then(entry.get_text().strip()))
         dialog.present(self)
 
@@ -2179,7 +2180,7 @@ class App(Adw.Application):
             .ccc-dot { min-width: 7px; min-height: 7px; border-radius: 99px; }
             .ccc-stage-local .ccc-dot { background: mix(#3584e4, @window_fg_color, 0.4); }
             .ccc-stage-qa .ccc-dot { background: mix(#e66100, @window_fg_color, 0.4); }
-            .ccc-stage-review .ccc-dot { background: mix(#9141ac, @window_fg_color, 0.4); }
+            .ccc-stage-review .ccc-dot { background: mix(#c061cb, @window_fg_color, 0.4); }
             .ccc-stage-prod .ccc-dot { background: mix(#26a269, @window_fg_color, 0.4); }
             .ccc-find { margin-top: 6px; padding: 4px; border-radius: 10px; background: @popover_bg_color;
                         box-shadow: 0 2px 8px alpha(black, 0.4); }
