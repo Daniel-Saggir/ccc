@@ -2016,7 +2016,7 @@ class Window(Adw.ApplicationWindow):
             cards = self.lists[group] = Gtk.ListBox(css_classes=['ccc-board'], selection_mode=Gtk.SelectionMode.NONE)
             cards.set_placeholder(label(empty, 'ccc-sub', margin_start=4))
             cards.set_sort_func(lambda a, b: a.pos - b.pos)
-            cards.connect('row-activated', lambda _, card: card.go())
+            cards.connect('row-activated', lambda _, card: self.open_card(card))
             column.append(self.heads[group])
             column.append(cards)
             self.columns.append(column)
@@ -3003,6 +3003,12 @@ class Window(Adw.ApplicationWindow):
         card.more_options.set_visible(bool(asked and asked['more']))
         card.output.set_lines(-1 if asked else 3)
         card.output.set_ellipsize(Pango.EllipsizeMode.NONE if asked else Pango.EllipsizeMode.END)
+
+    def open_card(self, card):
+        """A click or Enter on a card. The second half of a double click on an answer lands here too, on this card or on
+        the one that took its place: it does nothing."""
+        if card.answers.get_sensitive() and time.monotonic() - self.asking_since >= 0.7:
+            card.go()
 
     def answer(self, card, asked, digit):
         if time.monotonic() - self.asking_since < 0.7:  # another question may have come under the pointer
