@@ -279,17 +279,88 @@ def last_output(screen, waiting):
     return textwrap.dedent('\n'.join(lines[-12 if waiting else -4:]))
 
 
+OPTION = re.compile(r'( *(?:❯ )? *)(\d+)\. (.+)')
+HINTS = re.compile(r'((tab to amend|enter to confirm|(↑/↓ to navigate · )?enter to select|ctrl\+g to edit in [^·]+ · [^·]+) · )?esc to cancel')
+TYPED = ('Type something else', 'Tell Claude what to change')  # their digit only opens a text field
+
+
+def question(screen, typing=False):
+    """The question a waiting chat asks, if pressing one digit answers it: {'lines': all of it as on the screen, 'text':
+    what is asked, 'options': [(digit, text)]}, else None. typing: the cursor is shown, so a digit would be typed.
+    Only what is known for sure passes: one group of options 1 to n with one ❯, the known key hints, no checkboxes, no
+    question of several parts, nothing cut off. Checked against recordings of Claude Code 2.1.357."""
+    lines = prompt_lines(screen)
+    said = '\n'.join(lines).strip('\n').split('\n')
+    # ponytail: a long one isn't shown in full on a card, so it can't be answered there
+    if typing or len(said) < 4 or sum(map(bool, said)) > 20 or said[-2] or not HINTS.fullmatch(said[-1].strip()):
+        return None
+    if any(re.search(r'… \+?\d+ (more )?lines?', line) for line in said):
+        return None  # Claude itself left something out
+    if said[0].strip().startswith('Ask') and not said[0].strip().startswith('Ask · '):
+        return None  # the tabs of several parts
+    body = '\n'.join(said[:-1]).rstrip('\n').split('\n')
+    start = max((i + 1 for i, line in enumerate(body) if not line), default=0)  # the last paragraph, which may begin with the question
+    first = next((i for i in range(start, len(body)) if OPTION.fullmatch(body[i])), None)
+    if first is None or not any(line.strip() for line in body[:first]):
+        return None
+    options, column, cursors = [], OPTION.fullmatch(body[first]).start(2), 0
+    for line in body[first:]:
+        m = OPTION.fullmatch(line)
+        if m and m.start(2) == column:
+            if int(m[2]) != len(options) + 1 or m[3].startswith('['):
+                return None
+            options.append((m[2], m[3]))
+            cursors += '❯' in m[1]
+        elif re.search('[❯│┌└├]', line) or len(line) - len(line.lstrip()) <= column:
+            return None
+        else:  # the rest of a long option, or its description
+            options[-1] = (options[-1][0], f'{options[-1][1]}\n{line.strip()}')
+    if not 2 <= len(options) <= 9 or cursors != 1:
+        return None
+    text = [line for line in body[:first] if line.strip(' ╌─')]
+    return {'lines': lines, 'text': textwrap.dedent('\n'.join(text)),
+            'options': [(digit, text) for digit, text in options if text.split('\n')[0] not in TYPED]}
+
+
+def answer(s, asked, digit):
+    """Press an option's digit in a chat that still asks exactly what the card showed: why not, else None. Never Enter,
+    and never a second time. Takes up to a second: not for the main thread."""
+    pane, error = cannot_type(s, answering=True)
+    if error:
+        return error
+
+    def look():
+        flag, _, screen = tmux('display-message', '-p', '-t', pane, '#{cursor_flag}', ';',
+                               'capture-pane', '-p', '-J', '-t', pane).partition('\n')
+        return question(screen, flag != '0')
+    if look() != asked:
+        return 'its question has changed, look again'
+    r = subprocess.run(['tmux', 'send-keys', '-t', pane, '-l', digit], capture_output=True, text=True)
+    if r.returncode:
+        return r.stderr.strip() or 'tmux failed'
+    for _ in range(10):
+        time.sleep(0.1)
+        if look() != asked:
+            return None
+    return 'the answer wasn’t accepted, open the chat'
+
+
 def read_outputs(chats):
-    """{pid: last_output} of the chats with a tmux pane, read by one tmux call. A pane that is gone ends the call: the
+    """{pid: (last_output, question)} of the chats with a tmux pane, read by one tmux call. A pane that is gone ends the call: the
     chats after it are missing."""
     mark, args = uuid.uuid4().hex, []
     for s in chats:
         target = s['pane'] or (s['slot'] and f"={s['slot']}:")  # as in cannot_type()
         if target:
-            args += ['display-message', '-p', f"{mark} {s['pid']}", ';', 'capture-pane', '-p', '-J', '-t', target, ';']
+            args += ['display-message', '-p', '-t', target, f"{mark} {s['pid']} #{{cursor_flag}}", ';', 'capture-pane', '-p', '-J', '-t', target, ';']
     parts = (part.partition('\n') for part in tmux(*args[:-1]).split(f'{mark} ')[1:]) if args else ()
     waiting = {s['pid'] for s in chats if s.get('status') == 'waiting'}
-    return {int(pid): last_output(screen, int(pid) in waiting) for pid, _, screen in parts}
+    outputs = {}
+    for head, _, screen in parts:
+        pid, flag = head.split()
+        asking = int(pid) in waiting
+        outputs[int(pid)] = last_output(screen, asking), question(screen, flag != '0') if asking else None
+    return outputs
 
 
 DIM = re.compile(r'\x1b\[(?:0;)?2m.*?(?=\x1b\[(?:0|22)?m|$)')  # not 38;5;2m, a colour
@@ -307,15 +378,16 @@ def has_draft(screen):
     return input_box(screen) != ['❯']
 
 
-def cannot_type(s):
-    """(tmux pane, None), or (None, why nothing may be typed into this chat now). Everything is read anew."""
+def cannot_type(s, answering=False):
+    """(tmux pane, None), or (None, why nothing may be typed into this chat now). Everything is read anew.
+    answering: it has to be waiting, else it mustn't be."""
     now = read_json(f"{HOME}/.claude/sessions/{s['pid']}.json")
     if not is_live(s):
         return None, 'the chat has ended'
     if not now or now.get('sessionId') != s['sessionId']:
         return None, 'its status can’t be read now, try again'
-    if now.get('status') == 'waiting':
-        return None, 'it is waiting for your answer'
+    if (now.get('status') == 'waiting') != answering:
+        return None, 'it isn’t waiting any more' if answering else 'it is waiting for your answer'
     st = stat(s['pid'])
     if s['pane'] and st and st[2] != st[5]:  # its process group isn't its terminal's: Ctrl+Z, a shell would get the text
         return None, 'it isn’t running in the foreground of its terminal'
@@ -1920,6 +1992,7 @@ class Window(Adw.ApplicationWindow):
 
         # the board: a list of cards for each status
         self.cards, self.card_order, self.outputs, self.lists, self.heads = {}, None, {}, {}, {}
+        self.asking, self.asking_since = [], 0.0  # what the waiting cards show, and since when
         for group, colour, empty in (('waiting', 'ccc-amber', 'No chat needs you'), ('busy', 'ccc-blue', 'No chat is working'),
                                     ('idle', '', 'No chat is idle')):
             column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -2839,7 +2912,7 @@ class Window(Adw.ApplicationWindow):
         """A card for every chat, whatever Projects filters. They live and change in place like its rows."""
         old, self.cards = self.cards, {}
         held = any(card.more.get_active() for card in old.values())  # an open menu closes when its card moves
-        groups = dict.fromkeys(self.lists, 0)
+        groups, waiting = dict.fromkeys(self.lists, 0), []
         for s, root in self.every_chat():
             card = self.cards[s['pid'], s['sessionId']] = old.pop((s['pid'], s['sessionId']), None) or self.chat_card()
             card.session, card.root, card.pos = s, root, len(self.cards)
@@ -2850,10 +2923,16 @@ class Window(Adw.ApplicationWindow):
                 card.face = face
                 self.fill_chat(card, *face)
             card.open.set_visible(group == 'waiting')
-            output = self.outputs.get(s['pid'], '')
+            output, asked = self.outputs.get(s['pid'], ('', None))
+            asked = asked if group == 'waiting' else None
+            if asked != card.asked:
+                self.fill_answers(card, asked)
+            output = asked['text'] if asked else output
             if output != card.output.get_label():
                 card.output.set_label(output)
             card.output.set_visible(bool(output))
+            if group == 'waiting':
+                waiting.append((s['pid'], output, asked))
             if card.get_parent() is not self.lists[group] and not (held and card.get_parent()):
                 focused = card.get_state_flags() & Gtk.StateFlags.FOCUS_WITHIN
                 if card.get_parent():
@@ -2869,6 +2948,8 @@ class Window(Adw.ApplicationWindow):
                 cards.invalidate_sort()
             self.heads[group].set_label(f'{dict(SHOWS)[group]} · {groups[group]}')
         self.card_order = None if held else order
+        if waiting != self.asking:
+            self.asking, self.asking_since = waiting, time.monotonic()
 
     def chat_card(self):
         """A chat's row with its last output under it, and for a waiting chat a button to open it."""
@@ -2876,14 +2957,44 @@ class Window(Adw.ApplicationWindow):
         card.go = lambda: self.go_chat(card.session)
         line, box = card.get_child(), Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         card.set_child(None)
+        card.asked, card.answers = None, Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, visible=False)
         card.output = label('', 'monospace', 'ccc-output', wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, lines=3,
                             ellipsize=Pango.EllipsizeMode.END)
         card.open = Gtk.Button(label='Open chat', halign=Gtk.Align.START, css_classes=['ccc-open-chat'])
         card.open.connect('clicked', lambda *_: card.go())
-        for w in (line, card.output, card.open):
+        for w in (line, card.output, card.answers, card.open):
             box.append(w)
         card.set_child(box)
         return card
+
+    def fill_answers(self, card, asked):
+        """A button for each answer to the question a card shows, which is then shown in full."""
+        card.asked = asked
+        while child := card.answers.get_first_child():
+            card.answers.remove(child)
+        for digit, text in asked['options'] if asked else ():
+            button = Gtk.Button(child=label(f'{digit}. {text}', wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR), css_classes=['ccc-answer'])
+            button.connect('clicked', lambda *_, digit=digit: self.answer(card, asked, digit))
+            card.answers.append(button)
+        card.answers.set_sensitive(True)
+        card.answers.set_visible(bool(asked))
+        card.output.set_lines(-1 if asked else 3)
+        card.output.set_ellipsize(Pango.EllipsizeMode.NONE if asked else Pango.EllipsizeMode.END)
+
+    def answer(self, card, asked, digit):
+        if time.monotonic() - self.asking_since < 0.7:  # another question may have come under the pointer
+            self.toast('The board has just changed: look again')
+            return
+        s = card.session
+        card.grab_focus()
+        card.answers.set_sensitive(False)
+
+        def done(error):
+            if error:
+                self.toast(f'{name_of(s)}: {error}')
+            card.asked = False  # so the next refresh makes the buttons anew, for the same question too
+            self.tick()
+        threading.Thread(target=lambda: GLib.idle_add(done, answer(s, asked, digit)), daemon=True).start()
 
     def more_button(self, row):
         """The ⋮ of a row, shown while the pointer or the focus is on the row; a right-click opens its menu too."""
@@ -3286,6 +3397,7 @@ class App(Adw.Application):
             .ccc-board .success { color: mix(@success_color, @window_fg_color, 0.2); }  /* the cards are darker than the rows */
             .ccc-output { background: #1d1d20; color: #dededf; border-radius: 8px; padding: 8px 12px; }
             .ccc-open-chat { min-height: 24px; }
+            .ccc-answer { min-height: 24px; padding: 4px 12px; font-weight: normal; }
             .ccc-section { border-radius: 0; border-top: 1px solid alpha(currentColor, 0.12); padding: 0 14px 0 10px; min-height: 40px; }
             .ccc-section:checked { background: none; }
             .ccc-section:hover { background: alpha(currentColor, 0.07); }

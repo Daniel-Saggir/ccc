@@ -47,7 +47,8 @@ Open CCC from the app grid, or run `ccc-app`.
   opens its pull request.
 - **Board (Alt+0):** every chat as a card, in the columns Needs you, Working and Idle, with the last lines of its
   output. Click a card (or press Enter on it) to open the chat; ⋮ works as in Projects. The keys for the open chat
-  do nothing while the board covers it.
+  do nothing while the board covers it. A waiting chat that asks one question with a few answers can be answered
+  on its card; for any other question, open the chat.
 - **Stages:** ⋮ on a chat marks its ticket Local (blue), QA on stage 0–11 (orange), Review (purple)
   or Prod (green), shown as a colored dot and a label on the chat.
 - **Worktrees:**
