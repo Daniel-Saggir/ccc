@@ -3,7 +3,9 @@
 import importlib.machinery
 import importlib.util
 import os
+import subprocess
 import sys
+import tempfile
 
 sys.dont_write_bytecode = True
 path = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'ccc-app')
@@ -203,6 +205,66 @@ def test_has_draft():
     assert ccc.has_draft(box('a draft')) and ccc.has_draft(box('two', '  lines')) and ccc.has_draft(box('[Pasted text #1 +39 lines]'))
     assert ccc.has_draft(box(grey, mark='\x1b[38;5;211m!'))  # shell mode: the text would be run
     assert ccc.has_draft('') and ccc.has_draft(' Do you want to proceed?\n ❯ 1. Yes\n   2. No\n' + '─' * 31)  # not sure = yes
+
+
+def test_branch_may_go():
+    merged, other = {'state': 'MERGED', 'head': 'abc'}, {'state': 'OPEN', 'head': 'abc'}
+    assert ccc.branch_may_go('abc', None, 'refs/remotes/origin/main')       # pushed, or merged without squashing
+    assert ccc.branch_may_go('abc', merged, '')                             # squash-merged: no remote branch has it
+    assert not ccc.branch_may_go('abd', merged, '')                         # a commit after the merge
+    assert not ccc.branch_may_go('abc', other, '')
+    assert not ccc.branch_may_go('abc', None, '')
+    assert not ccc.branch_may_go('', merged, 'refs/remotes/origin/main')    # no such branch
+
+
+def test_deleting_keeps_commits():
+    """keep_worktree and drop_branch on a real repo."""
+    load, tmux = ccc.load, ccc.tmux
+    with tempfile.TemporaryDirectory() as d:
+        def git(*args):
+            return subprocess.run(['git', '-c', 'user.name=T', '-c', 'user.email=t@example.invalid', '-C', d, *args], check=True,
+                                  capture_output=True, text=True).stdout.strip()
+        try:
+            ccc.load, ccc.tmux = lambda: [], lambda *_: ''  # no chats: this test must not depend on the ones running here
+            git('init', '-q', '-b', 'main')
+            git('commit', '-q', '--allow-empty', '-m', 'one')
+            git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+            tree = os.path.join(d, 'tree')
+            git('worktree', 'add', '-q', '-b', 'work', tree)
+            assert ccc.keep_worktree(tree, 'work', []) == ''
+            assert 'on branch work now' in ccc.keep_worktree(tree, 'old', [])
+            with open(os.path.join(tree, 'new'), 'w'):
+                assert 'untracked' in ccc.keep_worktree(tree, 'work', [])
+            ccc.load = lambda: [(tree, [chat(name='late', cwd=tree)])]
+            assert 'late' in ccc.keep_worktree(tree, 'work', [])
+            assert 'late' not in ccc.keep_worktree(tree, 'work', [chat()])  # the confirmation counted it
+            ccc.load = lambda: []
+            ccc.tmux = lambda *_: f'{ccc.PREFIX}1\t{tree}'
+            assert 'starting' in ccc.keep_worktree(tree, 'work', [])
+            assert 'starting' not in ccc.keep_worktree(tree, 'work', [chat(slot=f'{ccc.PREFIX}1')])
+            ccc.tmux = lambda *_: f'{ccc.PREFIX}1\t{tree}-2'                 # another folder whose name starts the same
+            assert 'starting' not in ccc.keep_worktree(tree, 'work', [])
+            git('worktree', 'remove', '--force', tree)
+            assert ccc.keep_worktree(tree, 'work', []) == ''                # gone already
+
+            assert ccc.drop_branch(d, 'work', None) == '' and git('branch', '--list', 'work') == ''        # pushed
+            git('checkout', '-q', '-b', 'more')
+            git('commit', '-q', '--allow-empty', '-m', 'two')
+            head = git('rev-parse', 'HEAD')
+            git('checkout', '-q', 'main')
+            assert "aren't pushed" in ccc.drop_branch(d, 'more', None) and git('branch', '--list', 'more')
+            assert ccc.drop_branch(d, 'more', {'state': 'MERGED', 'head': head}) == '' and not git('branch', '--list', 'more')
+            assert ccc.drop_branch(d, 'more', None) == ''                   # gone already
+        finally:
+            ccc.load, ccc.tmux = load, tmux
+
+
+def test_git_error():
+    def error(stderr):
+        return ccc.git_error(subprocess.CompletedProcess([], 1, '', stderr), 'git failed')
+    assert error("Preparing worktree\nfatal: 'main' is already checked out\n") == "'main' is already checked out"
+    assert error("fatal: no such branch\nhint: try this\nhint: or that\n") == 'no such branch'
+    assert error('') == error('hint: only hints\n') == 'git failed'
 
 
 if __name__ == '__main__':
