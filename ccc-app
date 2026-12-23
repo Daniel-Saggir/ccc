@@ -431,16 +431,16 @@ def exclude_links(path):
             f.write(''.join(f'{link}\n' for link in links))
 
 
-_prs, _asking = {}, set()
+_prs, _asking = {}, set()  # both by (worktree, branch): after a switch the old branch's answer must not be used
 FAILED = {'FAILURE', 'ERROR', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE'}
 
 
 def pr_of(root, branch):
-    """The branch's PR as {state, draft, url, checks}, else None. gh is asked in the background, at most every
-    5 minutes per worktree, so a slow gh never holds up the refresh."""
-    at, pr = _prs.get(root, (0, None))
-    if branch and time.time() - at > 300 and root not in _asking:
-        _asking.add(root)
+    """The branch's PR as {state, draft, url, checks, head}, else None. gh is asked in the background, at most every
+    5 minutes per branch, so a slow gh never holds up the refresh."""
+    at, pr = _prs.get((root, branch), (0, None))
+    if branch and time.time() - at > 300 and (root, branch) not in _asking:
+        _asking.add((root, branch))
         threading.Thread(target=ask_pr, args=(root, branch), daemon=True).start()
     return pr
 
@@ -448,7 +448,7 @@ def pr_of(root, branch):
 def ask_pr(root, branch):
     pr = None
     try:
-        r = subprocess.run(['gh', 'pr', 'view', branch, '--json', 'state,isDraft,url,baseRefName,statusCheckRollup'], cwd=root,
+        r = subprocess.run(['gh', 'pr', 'view', branch, '--json', 'state,isDraft,url,baseRefName,headRefOid,statusCheckRollup'], cwd=root,
                            capture_output=True, text=True, timeout=20)
         data = json.loads(r.stdout) if r.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired, ValueError):
@@ -459,9 +459,10 @@ def ask_pr(root, branch):
                    for c in data.get('statusCheckRollup') or []}
         checks = ('failing' if results & FAILED else 'running' if results & {'PENDING', 'EXPECTED', ''} else
                   'passing' if results else None)
-        pr = {'state': data['state'], 'draft': data['isDraft'], 'url': data['url'], 'checks': checks, 'base': data.get('baseRefName')}
-    _prs[root] = (time.time(), pr)
-    _asking.discard(root)
+        pr = {'state': data['state'], 'draft': data['isDraft'], 'url': data['url'], 'checks': checks,
+              'base': data.get('baseRefName'), 'head': data['headRefOid']}
+    _prs[root, branch] = (time.time(), pr)
+    _asking.discard((root, branch))
 
 
 def pr_chip(pr):
@@ -480,6 +481,56 @@ def ci_chip(pr):
     if pr and pr['state'] in ('MERGED', 'CLOSED'):
         return pr_chip(pr)
     return {'failing': ('CI ✗', 'error'), 'passing': ('CI ✓', 'success')}.get(pr and pr['checks'])
+
+
+def git_error(r, default):
+    lines = [line for line in r.stderr.strip().splitlines() if not line.startswith('hint:')]
+    return (lines or [default])[-1].removeprefix('fatal: ')
+
+
+def keep_worktree(root, branch, chats):
+    """Why a worktree may not be deleted now, else ''. Everything is read anew: Projects can be seconds behind.
+    branch, chats: what the confirmation was about."""
+    def inside(path):
+        return (os.path.realpath(path) + '/').startswith(os.path.realpath(root) + '/')
+
+    def git(*args):
+        return subprocess.run(['git', '-C', root, *args], capture_output=True, text=True)
+    if not os.path.isdir(root):
+        return ''  # Claude removes a worktree it made itself on exit
+    pids, slots = {s['pid'] for s in chats}, {s['slot'] for s in chats}
+    new = next((s for _, ss in load() for s in ss if s['pid'] not in pids and inside(s['cwd'])), None)
+    if new:
+        return f'the chat {name_of(new)} has started there'
+    # a chat that was just started has no session file yet; a shell split off a chat has none at all
+    if any(slot.startswith(PREFIX) and slot not in slots and inside(path) for slot, _, path in (
+            line.partition('\t') for line in tmux('list-panes', '-a', '-F', '#{session_name}\t#{pane_current_path}').splitlines())):
+        return 'a chat is starting there, or a shell next to one is open there'
+    now = git('symbolic-ref', '-q', '--short', 'HEAD').stdout.strip()
+    if now != branch:
+        return f"it is on {f'branch {now}' if now else 'no branch'} now, not on {branch or 'none'}"
+    if not now and not git('for-each-ref', '--contains', 'HEAD', '--count=1').stdout:
+        return 'it has commits that are on no branch'
+    exclude_links(root)  # worktrees made before link_ignored excluded its links
+    r = git('status', '--porcelain', '-unormal')  # whatever status.showUntrackedFiles says
+    return git_error(r, 'git status failed') if r.returncode else 'it has uncommitted or untracked files' if r.stdout.strip() else ''
+
+
+def branch_may_go(head, pr, remotes):
+    """Whether deleting a branch loses no commits. head = its last commit, pr = its PR (see pr_of), remotes = the remote
+    branches that contain head. A squash-merged branch is in no remote branch: then its PR must end at the same commit."""
+    return bool(head) and bool(remotes or pr and pr['state'] == 'MERGED' and pr['head'] == head)
+
+
+def drop_branch(main, branch, pr):
+    """Delete a branch, unless that loses commits: why it was kept, else ''."""
+    def git(*args):
+        return subprocess.run(['git', '-C', main, *args], capture_output=True, text=True)
+    head = git('rev-parse', '-q', '--verify', f'refs/heads/{branch}').stdout.strip()
+    if not branch_may_go(head, pr, git('for-each-ref', '--contains', head, '--count=1', 'refs/remotes').stdout if head else ''):
+        return f"Kept branch {branch}: it has commits that aren't pushed" if head else ''
+    r = git('branch', '-D', '--', branch)
+    return f"Kept branch {branch}: {git_error(r, 'git branch failed')}" if r.returncode else ''
 
 
 _counts = {}  # root -> (when counted, its chats' last status change then, files changed or None)
@@ -652,11 +703,6 @@ def claude_args(name='', message=''):
 def bytes_over(cwd, cmd):
     """By how many bytes a chat's command is too long: tmux takes 16364 bytes of arguments, each with its end mark."""
     return max(0, sum(len(os.fsencode(arg)) + 1 for arg in slot_args(PREFIX + 'xxxxxx', cwd, cmd)) - 16364)
-
-
-def git_error(r, default):
-    lines = [line for line in r.stderr.strip().splitlines() if not line.startswith('hint:')]
-    return (lines or [default])[-1].removeprefix('fatal: ')
 
 
 def new_worktree(root, name):
@@ -1625,6 +1671,12 @@ class Window(Adw.ApplicationWindow):
                          default_height=self.state.get('height', 900))
         if self.state.get('maximized'):
             self.maximize()
+        style = Adw.StyleManager.get_default()
+
+        def theme(*_):  # GTK's CSS can only tell dark from light since 4.20
+            (self.remove_css_class if style.get_dark() else self.add_css_class)('ccc-light')
+        style.connect('notify::dark', theme)
+        theme()
         self.pages, self.repos, self.act = {}, [], None
         self.team_sig = self.viewer_key = None
         self.viewer, self.open_files, self.busy, self.again = None, set(), False, False
@@ -2335,8 +2387,9 @@ class Window(Adw.ApplicationWindow):
 
     def delete_worktrees(self, roots):
         """Close the worktrees' chats, then remove them; one with uncommitted or untracked files is skipped."""
-        chats = {root: ss for root, ss in self.repos if root in roots}
-        count = sum(len(ss) for ss in chats.values())
+        chats = dict(self.repos)
+        plan = [(root, self.branches.get(root, ''), chats.get(root, [])) for root in roots]
+        count = sum(len(ss) for _, _, ss in plan)
         names = ', '.join(os.path.basename(root) for root in roots)
         drop = Gtk.CheckButton(label='Also delete the branch' + ('es' if len(roots) > 1 else ''))
         dialog = Adw.AlertDialog(heading=f'Delete worktree {names}?' if len(roots) == 1 else f'Delete {len(roots)} merged worktrees?',
@@ -2352,40 +2405,44 @@ class Window(Adw.ApplicationWindow):
             if response != 'delete':
                 return
             # checked before closing the chats, so a skipped worktree keeps its chats running
-            for root in roots:
-                if os.path.isdir(root):
-                    exclude_links(root)  # worktrees made before link_ignored excluded its links
-            dirty =[root for root in roots if os.path.isdir(root) and subprocess.run(
-                ['git', '-C', root, 'status', '--porcelain'], capture_output=True, text=True).stdout.strip()]
-            if dirty:
-                self.toast(f"Uncommitted changes, skipped: {', '.join(os.path.basename(root) for root in dirty)}")
-            clean = [root for root in roots if root not in dirty]
-            for root in clean:
-                for s in chats.get(root, []):
-                    self.do_close(s)
-            if clean:  # after do_close has killed the chats' tmux sessions
-                GLib.timeout_add(2000, self.remove_worktrees, clean, drop.get_active())
+            kept = {root: keep_worktree(root, branch, ss) for root, branch, ss in plan}
+            going = [(root, branch, ss) for root, branch, ss in plan if not kept[root]]
+            notes = [f'Kept {os.path.basename(root)}: {why}' for root, why in kept.items() if why]
+            for s in (s for _, _, ss in going for s in ss):
+                self.do_close(s)
+            if going:  # after do_close has killed the chats' tmux sessions
+                GLib.timeout_add(2000, self.remove_worktrees, going, drop.get_active(), notes)
+            else:
+                self.deleted(0, notes)
         dialog.connect('response', done)
         dialog.present(self)
 
-    def remove_worktrees(self, roots, drop_branches):
-        failed = []
-        for root in roots:
-            main, branch = main_checkout(root), self.branches.get(root)
-            # Claude Code locks the worktrees it makes; unlocking is safe, `remove` without --force keeps a dirty tree
-            subprocess.run(['git', '-C', main, 'worktree', 'unlock', root], capture_output=True)
-            if os.path.isdir(root):  # else Claude removed it itself on exit
-                r = subprocess.run(['git', '-C', main, 'worktree', 'remove', root], capture_output=True, text=True)
-                if r.returncode:
-                    failed.append(git_error(r, 'git worktree remove failed'))
-                    continue
+    def remove_worktrees(self, plan, drop_branches, notes):
+        count = 0
+        for root, branch, chats in plan:
+            main, why = main_checkout(root), keep_worktree(root, branch, chats)  # again: seconds have passed
+            if not why:
+                # Claude Code locks the worktrees it makes; unlocking is safe, `remove` without --force keeps a dirty tree
+                subprocess.run(['git', '-C', main, 'worktree', 'unlock', root], capture_output=True)
+                if os.path.isdir(root):
+                    r = subprocess.run(['git', '-C', main, 'worktree', 'remove', root], capture_output=True, text=True)
+                    why = git_error(r, 'git worktree remove failed') if r.returncode else ''
+            if why:
+                notes.append(f'Kept {os.path.basename(root)}: {why}')
+                continue
+            count += 1
             subprocess.run(['git', '-C', main, 'worktree', 'prune'], capture_output=True)
-            if drop_branches and branch:  # -D: a squash-merged branch is not an ancestor of master
-                subprocess.run(['git', '-C', main, 'branch', '-D', branch], capture_output=True)
-        deleted = len(roots) - len(failed)
-        self.toast('; '.join(([f'Deleted {deleted} worktree(s)'] if deleted else []) + failed))
+            why = drop_branch(main, branch, _prs.get((root, branch), (0, None))[1]) if drop_branches and branch else ''
+            if why:
+                notes.append(why)
+        self.deleted(count, notes)
         self.tick()
         return False
+
+    def deleted(self, count, notes):
+        """Say how many worktrees were deleted, and what was kept and why."""
+        text = '\n'.join(([f'Deleted {count} worktree(s)'] if count else []) + notes)
+        self.toasts.add_toast(Adw.Toast(custom_title=Gtk.Label(label=text, wrap=True, xalign=0), timeout=15 if notes else 3))
 
     def show_plan(self):
         path = plan_of(self.act) if self.act else None
@@ -3221,6 +3278,7 @@ class App(Adw.Application):
             .ccc-lamp { min-width: 12px; min-height: 12px; border-radius: 99px; }
             .ccc-lamp.none { background: none; }
             .ccc-lamp.waiting { background: mix(#f5c211, @window_fg_color, 0.3); }
+            .ccc-light .ccc-lamp.waiting { background: #946f00; }  /* 3:1 on its row, also a selected one */
             .ccc-lamp.unread { background: mix(#3584e4, @window_fg_color, 0.2); }
             .ccc-lamp.busy { min-width: 6px; min-height: 6px; border: 3px solid mix(#3584e4, @window_fg_color, 0.2); }
             .ccc-lamp.idle, .ccc-lamp.bg, .ccc-lamp.away { min-width: 8px; min-height: 8px;
