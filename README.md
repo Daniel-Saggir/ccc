@@ -29,18 +29,17 @@ Open CCC from the app grid, or run `ccc-app`.
 ## What it does
 
 - **Projects:** the chats that need you on top, then every other chat, under its repo and its
-  worktree (or the main checkout), with the branch. Click a repo or worktree to fold it. Every git worktree of the repo is
+  worktree (or **master**, the repo's main folder, with its branch when that is another one). Click a repo or worktree to fold it. Every git worktree of the repo is
   listed; the dim ones have no chat: click one to start a chat in it. Search, or filter with All / Needs you / Working / Idle; sort from
   the menu at the top of the pane.
-- **Rows:** a chat's name and how long ago its status changed, then its status, its PR's CI result (`CI ✓`,
-  `CI ✗`, `merged`), the number of changed files (`±3`) and its stage. Hover for all of it, with the folder,
-  branch and PR.
+- **Rows:** a chat's status dot, name, stage and how long ago its status changed. A worktree shows its PR's result
+  (`✓` = CI passes, `CI ✗`, `merged`). Hover for the rest: status, changed files, folder, branch and PR.
 - **⋮** on a row (or a right-click): rename the chat, start another one there, open its pull request, set its
   stage, close it, or delete its worktree.
 - **Status:** an amber dot marks a chat that needs you, a thick blue ring one that is working, a solid blue
   dot one that finished and that you haven't opened since, and a thin gray ring an idle one (dashed: a
   background chat; with a center dot: a chat running outside CCC).
-- **New chat:** pick the repo and where the chat works (the current folder, the main checkout or a new
+- **New chat:** pick the repo and where the chat works (the current folder, master or a new
   worktree), a name (empty = none) and, if you like, a first message. Alt+R or ⋮ renames a chat.
 - **Go to… (Alt+K):** type part of a chat's name, its repo or an action, then Enter.
 - **N need you**, in the header, or Alt+W: the next chat that waits for you. The chip next to the chat's name
@@ -81,7 +80,7 @@ Open CCC from the app grid, or run `ccc-app`.
 
 *Your turn* (chats that wait for an answer, then chats that finished and you haven't opened since), *Working* and *Idle*.
 *Your turn* is only there when it has a chat. Simple questions can be answered on the card.
-A card shows the chat's repo, worktree and branch, and the end of Claude's last reply.
+A card shows the chat's name, its repo, worktree and branch, and the end of Claude's last reply.
 
 ![The board: three columns of chats, with answer buttons on the ones that wait](images/board.png)
 
