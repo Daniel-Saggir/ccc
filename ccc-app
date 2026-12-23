@@ -39,7 +39,7 @@ VIEW = 'ccc-view-'  # grouped tmux sessions the Teammates pane looks through
 SHELL = os.environ.get('SHELL', '/bin/bash')
 STAGES = {'local': 'Local', 'qa': 'QA', 'review': 'Review', 'prod': 'Prod'}  # colors: .ccc-stage-* in the CSS
 HELP = '''Alt+↑ / Alt+↓   previous / next chat shown in Projects
-Alt+0   board: all chats side by side by status (again: back to the chat)
+Alt+0   board: all chats as cards, a tab for each status (again: back to the chat)
 Alt+W   next chat that needs you
 Alt+K   go to a chat or action
 Alt+N   new chat (current folder, master or new worktree)
@@ -2016,15 +2016,12 @@ class Window(Adw.ApplicationWindow):
                                       tooltip_text='Go to the next chat that needs you  (Alt+W)')
         self.btn_waiting.connect('clicked', lambda *_: self.next_waiting())
         header.pack_end(self.btn_waiting)
-        self.columns = Gtk.Box(spacing=24, homogeneous=True, margin_start=20, margin_end=20, margin_top=20, margin_bottom=16)
-        # in a narrow window Go to… goes first and the board's columns stack, then the PR (a row's ⋮ opens it too), "need you"
+        # in a narrow window Go to… goes first, then the PR (a row's ⋮ opens it too), "need you"
         # and the Chat | Board switch go; Go to… and the board are in the menu too
         for width, hidden in ((900, [go]), (820, [go, slot, self.need_words, switch])):
             narrow = Adw.Breakpoint.new(Adw.BreakpointCondition.parse(f'max-width: {width}px'))
             for w in hidden:
                 narrow.add_setter(w, 'visible', False)
-            narrow.add_setter(self.columns, 'orientation', Gtk.Orientation.VERTICAL)
-            narrow.add_setter(self.columns, 'homogeneous', False)
             self.add_breakpoint(narrow)
         self.set_size_request(510, 345)  # with a breakpoint the window no longer takes its smallest size from what is in it
 
@@ -2125,28 +2122,36 @@ class Window(Adw.ApplicationWindow):
         self.fitted = None  # see place_right()
         self.inner.connect('notify::max-position', self.place_right)
 
-        # the board: a list of cards for each status
-        self.cards, self.card_order, self.outputs, self.lists, self.heads = {}, None, {}, {}, {}
+        # the board: a tab for each status, with its cards in a grid
+        self.cards, self.card_order, self.outputs, self.lists, self.heads, self.tabs = {}, None, {}, {}, {}, {}
         self.asking, self.asking_since = [], 0.0  # what the waiting cards show, and since when
-        for group, colour, empty in (('waiting', 'ccc-amber', ''), ('busy', 'ccc-blue', 'No chat is working'),
-                                    ('idle', '', 'No chat is idle')):
-            column, head = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12), Gtk.Box(spacing=8, margin_start=4)
-            head.append(label('Your turn' if group == 'waiting' else dict(SHOWS)[group], 'heading', colour))
+        tabs = Gtk.Box(spacing=6, margin_start=20, margin_end=20, margin_top=14, margin_bottom=10)
+        self.groups = Gtk.Stack(vhomogeneous=False, margin_start=20, margin_end=20, margin_top=4, margin_bottom=20)
+        for group, title, colour, empty in (('waiting', 'Your turn', 'ccc-amber', 'Nothing needs you'), ('busy', 'Working', 'ccc-blue', 'No chat is working'),
+                                           ('idle', 'Idle', '', 'No chat is idle')):
+            head = Gtk.Box(spacing=8)
+            head.append(label(title, colour))
             self.heads[group] = label('', 'caption', 'ccc-count', valign=Gtk.Align.CENTER)
             head.append(self.heads[group])
-            cards = self.lists[group] = Gtk.ListBox(css_classes=['ccc-board'], selection_mode=Gtk.SelectionMode.NONE)
-            cards.set_placeholder(label(empty, 'ccc-sub', margin_start=4))
+            tab = self.tabs[group] = Gtk.ToggleButton(child=head, css_classes=['flat', 'ccc-boardtab'], group=self.tabs.get('waiting'))
+            tab.connect('toggled', lambda tab, group=group: tab.get_active() and self.show_group(group))
+            tabs.append(tab)
+            cards = self.lists[group] = Gtk.FlowBox(css_classes=['ccc-board'], selection_mode=Gtk.SelectionMode.NONE,
+                                                    max_children_per_line=6, column_spacing=16, row_spacing=16, valign=Gtk.Align.START)
             cards.set_sort_func(lambda a, b: a.pos - b.pos)
-            cards.connect('row-activated', lambda _, card: self.open_card(card))
-            column.append(head)
-            column.append(cards)
-            self.columns.append(column)
+            cards.connect('child-activated', lambda _, card: self.open_card(card))
+            cards.nothing = label(empty, 'ccc-sub', halign=Gtk.Align.CENTER, margin_top=60)
+            page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            page.append(cards.nothing)
+            page.append(cards)
+            self.groups.add_named(page, group)
         self.views = Gtk.Stack()
         self.views.add_named(self.outer, 'chat')
-        self.clamp = Adw.Clamp(child=self.columns)  # keeps lines readable in a wide window, see draw_board()
-        board = scrolled(self.clamp)
-        board.add_css_class('ccc-canvas')
-        board.set_overlay_scrolling(False)  # an overlay scrollbar fades for seconds, frame by frame, after every change on a card
+        self.board = scrolled(self.groups)
+        self.board.set_overlay_scrolling(False)  # an overlay scrollbar fades for seconds, frame by frame, after every change on a card
+        board = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=['ccc-canvas'])
+        board.append(tabs)
+        board.append(self.board)
         self.views.add_named(board, 'board')
 
         self.toasts = Adw.ToastOverlay(child=self.views)
@@ -2934,6 +2939,7 @@ class Window(Adw.ApplicationWindow):
         name = {'needs': 'Needs you', 'merged': ''}.get(kind, os.path.basename(what) or what)
         if kind == 'tree' and main_checkout(what) == what:
             name = 'master'
+            row.add_css_class('ccc-main')
         if kind in ('tree', 'bare', 'merged'):
             box.set_margin_start(16)
         if kind == 'bare':
@@ -3004,10 +3010,10 @@ class Window(Adw.ApplicationWindow):
         (row.add_css_class if chip and chip[0] == 'merged' else row.remove_css_class)('ccc-done')
         row.merged = merged
 
-    def chat_row(self):
+    def chat_row(self, kind=Gtk.ListBoxRow):
         """Name, stage and age; under them what else there is to say, see chat_face()."""
         box = Gtk.Box(spacing=10)
-        row = Gtk.ListBoxRow(child=box, css_classes=['ccc-chat'])
+        row = kind(child=box, css_classes=['ccc-chat'])
         row.face, row.go = None, lambda: self.open_session(row.session)
         row.lamp = Gtk.Box(valign=Gtk.Align.CENTER)
         row.name = label('', hexpand=True, ellipsize=Pango.EllipsizeMode.END)
@@ -3047,7 +3053,7 @@ class Window(Adw.ApplicationWindow):
             pr and f'PR {pr_chip(pr)[0]}', files and f"{files} changed file{'s' if files > 1 else ''}", stage and f'Stage: {stage[1]}')))
         status = where(s, unread, at) + mates
         card = under == 'card'
-        # the lamp, or a card's column, says these
+        # the lamp, or a card's tab, says these
         status = ' · '.join(part for part in status.split(' · ') if part not in ('Needs you', 'Working', 'Idle', '' if card else 'Finished'))
         return (lamp_of(s, unread), name_of(s), age_text(s.get('statusUpdatedAt'), time.time()), status,
                 ci_chip(pr) if card else None, f'±{files}' if card and files else '', stage, under == 'tree', tip)
@@ -3089,18 +3095,25 @@ class Window(Adw.ApplicationWindow):
             action.set_enabled(not board)
         if board:
             self.draw_board()
+            if self.lists['waiting'].get_child_at_index(0):
+                self.tabs['waiting'].set_active(True)
+            elif not any(tab.get_active() for tab in self.tabs.values()):
+                self.tabs['busy' if self.lists['busy'].get_child_at_index(0) else 'idle'].set_active(True)
         self.views.set_visible_child_name('board' if board else 'chat')
         child = self.stack.get_visible_child()
         if board:
-            first = self.lists['waiting'].get_row_at_index(0) or next(iter(self.cards.values()), None)
-            (first or self.btn_board).grab_focus()
+            (self.lists[self.groups.get_visible_child_name()].get_child_at_index(0) or self.btn_board).grab_focus()
         elif isinstance(child, Page):
             child.chat.grab_focus()
         self.draw_title()
         self.tick()
 
+    def show_group(self, group):
+        self.groups.set_visible_child_name(group)
+        self.board.get_vadjustment().set_value(0)
+
     def column_of(self, s):
-        """A chat's column on the board: 'waiting' is Your turn, also for one that finished and wasn't opened since."""
+        """A chat's tab on the board: 'waiting' is Your turn, also for one that finished and wasn't opened since."""
         group = group_of(s)
         return 'waiting' if group == 'idle' and self.unread(s) else group
 
@@ -3124,6 +3137,8 @@ class Window(Adw.ApplicationWindow):
             card.repo.set_label(os.path.basename(main))
             card.tree.set_label('master' if root == main else os.path.basename(root))
             card.tree.set_css_classes(['ccc-master'] if root == main else [])
+            card.tree.set_halign(Gtk.Align.START if root == main else Gtk.Align.FILL)  # the tag is as wide as its word
+            card.tree.set_ellipsize(Pango.EllipsizeMode.NONE if root == main else Pango.EllipsizeMode.END)
             card.branch.set_label(branch or '–')
             card.foot.set_visible(asks)
             output, asked = self.outputs.get(s['pid'], ('', None))
@@ -3142,8 +3157,8 @@ class Window(Adw.ApplicationWindow):
                 if card.get_parent():
                     card.get_parent().remove(card)
                 self.lists[group].append(card)
-                if focused:
-                    card.grab_focus()
+                if focused:  # it is on another tab now
+                    self.tabs[self.groups.get_visible_child_name()].grab_focus()
         for card in old.values():
             card.get_parent().remove(card)
         order = [(key, self.column_of(card.session)) for key, card in self.cards.items()]
@@ -3151,18 +3166,15 @@ class Window(Adw.ApplicationWindow):
             if order != self.card_order and not held:
                 cards.invalidate_sort()
             self.heads[group].set_label(str(groups[group]))
-        turn = self.lists['waiting'].get_row_at_index(0) is not None
-        self.lists['waiting'].get_parent().set_visible(turn)  # empty: the others get its room
-        width = 640 * (3 if turn else 2)
-        self.clamp.set_maximum_size(width)
-        self.clamp.set_tightening_threshold(width)
+            cards.nothing.set_visible(not groups[group])
         self.card_order = None if held else order
         if waiting != self.asking:
             self.asking, self.asking_since = waiting, time.monotonic()
 
     def chat_card(self):
         """A chat's name and place, its last output, for a waiting chat its answers and a button to open it, then its tags."""
-        card = self.chat_row()
+        card = self.chat_row(Gtk.FlowBoxChild)
+        card.set_size_request(400, -1)  # the grid has as many columns of this as fit
         card.go = lambda: self.go_chat(card.session)
         line, box = card.get_child(), Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         card.set_child(None)
@@ -3174,7 +3186,7 @@ class Window(Adw.ApplicationWindow):
         text.remove(card.tags)
         top.add_css_class('ccc-card-top')
         place = Gtk.Box(spacing=12, homogeneous=True, margin_top=10)  # the same columns on every card
-        card.repo, card.tree, card.branch = (label('', ellipsize=Pango.EllipsizeMode.END, halign=Gtk.Align.START) for _ in range(3))
+        card.repo, card.tree, card.branch = (label('', ellipsize=Pango.EllipsizeMode.END, max_width_chars=1) for _ in range(3))
         for key, value in (('Repo', card.repo), ('Worktree', card.tree), ('Branch', card.branch)):
             part = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
             part.append(label(key, 'caption', 'ccc-sub'))
@@ -3187,8 +3199,12 @@ class Window(Adw.ApplicationWindow):
         top.remove(card.stage)
         card.tags.prepend(card.stage)
         card.where.set_xalign(1)
+        for w in (card.name, card.where):
+            w.set_max_width_chars(1)
+        card.tags.set_vexpand(True)  # at the bottom, also of a card with a longer one next to it
+        card.tags.set_valign(Gtk.Align.END)
         card.asked, card.answers = None, Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, visible=False)
-        card.output = label('', wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, lines=5,
+        card.output = label('', wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, lines=5, max_width_chars=1,
                             ellipsize=Pango.EllipsizeMode.END)
         card.foot, open_chat = Gtk.Box(spacing=10), Gtk.Button(label='Open chat', css_classes=['ccc-open-chat'])
         open_chat.connect('clicked', lambda *_: card.go())
@@ -3210,7 +3226,7 @@ class Window(Adw.ApplicationWindow):
         while child := card.answers.get_first_child():
             card.answers.remove(child)
         for digit, text in asked['options'] if asked else ():
-            button = Gtk.Button(child=label(f'{digit}. {text}', wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR), css_classes=['ccc-answer'])
+            button = Gtk.Button(child=label(f'{digit}. {text}', wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, max_width_chars=1, hexpand=True), css_classes=['ccc-answer'])
             button.connect('clicked', lambda *_, digit=digit: self.answer(card, asked, digit))
             card.answers.append(button)
         card.answers.set_sensitive(True)
@@ -3669,7 +3685,10 @@ class App(Adw.Application):
             row.ccc-repo { margin-top: 16px; }
             .ccc-master { color: mix(#2190a4, @window_fg_color, 0.5); background: alpha(#2190a4, 0.18);
                           border-radius: 99px; padding: 1px 9px; }
+            row.ccc-group.ccc-main { background: alpha(#2190a4, 0.2); border-radius: 10px; }
+            row.ccc-group.ccc-main:hover { background: alpha(#2190a4, 0.3); }
             .ccc-light .ccc-master { color: #175e6b; background: alpha(#2190a4, 0.14); }
+            row.ccc-main .ccc-master { background: none; padding: 0; }  /* its whole row has the color */
             .ccc-tags > .ccc-stage-local { background: alpha(#3584e4, 0.2); }
             .ccc-tags > .ccc-stage-qa { background: alpha(#e66100, 0.2); }
             .ccc-tags > .ccc-stage-review { background: alpha(#c061cb, 0.2); }
@@ -3683,9 +3702,11 @@ class App(Adw.Application):
             .ccc-amber { color: mix(#f5c211, @window_fg_color, 0.65); }
             .ccc-blue { color: mix(#3584e4, @window_fg_color, 0.4); }
             /* a row's buttons: there for the keyboard, seen on hover, focus, selection and while its menu is open */
-            row .ccc-more { opacity: 0; }
-            row:hover .ccc-more, row:focus-within .ccc-more, row:selected .ccc-more, row.ccc-open .ccc-more { opacity: 1; }
-            row:hover .ccc-age, row:focus-within .ccc-age, row:selected .ccc-age, row.ccc-open .ccc-age { opacity: 0; }
+            .ccc-chat .ccc-more, .ccc-group .ccc-more { opacity: 0; }
+            .ccc-chat:hover .ccc-more, .ccc-chat:focus-within .ccc-more, .ccc-chat:selected .ccc-more, .ccc-chat.ccc-open .ccc-more,
+            .ccc-group:hover .ccc-more, .ccc-group:focus-within .ccc-more, .ccc-group.ccc-open .ccc-more { opacity: 1; }
+            .ccc-chat:hover .ccc-age, .ccc-chat:focus-within .ccc-age, .ccc-chat:selected .ccc-age, .ccc-chat.ccc-open .ccc-age,
+            .ccc-group:hover .ccc-age, .ccc-group:focus-within .ccc-age, .ccc-group.ccc-open .ccc-age { opacity: 0; }
             button.ccc-more, .ccc-more > button { min-width: 24px; min-height: 24px; padding: 0; }
             .ccc-clean { min-height: 24px; padding: 0 8px; font-size: 0.86em; font-weight: normal; }
             .ccc-menu button { font-weight: normal; padding: 4px 10px; min-height: 24px; }
@@ -3704,16 +3725,18 @@ class App(Adw.Application):
             .ccc-light .ccc-canvas { background: alpha(black, 0.03); }
             .ccc-count { background: alpha(currentColor, 0.1); border-radius: 99px; padding: 1px 8px; }
             .ccc-board { background: none; }
-            .ccc-board row.ccc-chat { padding: 14px 16px; margin-bottom: 12px; border-radius: 14px; background: @card_bg_color;
+            .ccc-boardtab { border-radius: 99px; padding: 4px 8px 4px 16px; min-height: 28px; }
+            .ccc-boardtab:checked { background: alpha(currentColor, 0.14); }
+            .ccc-board > .ccc-chat { padding: 14px 16px; border-radius: 14px; background: @card_bg_color;
                                       border: 1px solid alpha(currentColor, 0.08); box-shadow: 0 1px 3px alpha(black, 0.14);
                                       transition: border-color 150ms ease-out, box-shadow 150ms ease-out; }
-            .ccc-board row.ccc-chat:hover { border-color: alpha(currentColor, 0.24); box-shadow: 0 4px 12px alpha(black, 0.2); }
-            .ccc-board row.ccc-chat.ccc-unread { border-color: alpha(#3584e4, 0.45);
+            .ccc-board > .ccc-chat:hover { border-color: alpha(currentColor, 0.24); box-shadow: 0 4px 12px alpha(black, 0.2); }
+            .ccc-board > .ccc-chat.ccc-unread { border-color: alpha(#3584e4, 0.45);
                 background: linear-gradient(to bottom, alpha(#3584e4, 0.16), alpha(#3584e4, 0.05)), @card_bg_color; }
-            .ccc-board row.ccc-chat.ccc-unread:hover { border-color: alpha(#3584e4, 0.8); }
-            .ccc-board row.ccc-chat.ccc-waiting { border-color: alpha(#f5c211, 0.45);
+            .ccc-board > .ccc-chat.ccc-unread:hover { border-color: alpha(#3584e4, 0.8); }
+            .ccc-board > .ccc-chat.ccc-waiting { border-color: alpha(#f5c211, 0.45);
                 background: linear-gradient(to bottom, alpha(#f5c211, 0.14), alpha(#f5c211, 0.04)), @card_bg_color; }
-            .ccc-board row.ccc-chat.ccc-waiting:hover { border-color: alpha(#f5c211, 0.8); }
+            .ccc-board > .ccc-chat.ccc-waiting:hover { border-color: alpha(#f5c211, 0.8); }
             .ccc-card-top > .body, .ccc-card-top > .heading { font-size: 1.2em; font-weight: bold; }
             .ccc-place { border-bottom: 1px solid alpha(currentColor, 0.1); padding-bottom: 10px; }
             .ccc-reply { opacity: 0.88; line-height: 1.25; }
@@ -3732,8 +3755,8 @@ class App(Adw.Application):
             .ccc-note { background: #99c1f1; color: #10233a; border-radius: 7px; }
             .ccc-note button { color: inherit; font-weight: normal; padding: 4px 8px; min-height: 22px; min-width: 0; }
             .ccc-noting entry, .ccc-noting button { color: #f6f5f4; background: #36363a; }
-            row.ccc-chat .success, row.ccc-group .success { color: mix(@success_color, @window_fg_color, 0.35); }  /* 4.5:1 on every row */
-            row.ccc-chat .error, row.ccc-group .error { color: mix(@error_color, @window_fg_color, 0.35); }
+            .ccc-chat .success, row.ccc-group .success { color: mix(@success_color, @window_fg_color, 0.35); }  /* 4.5:1 on every row */
+            .ccc-chat .error, row.ccc-group .error { color: mix(@error_color, @window_fg_color, 0.35); }
             /* a chat's status; never the theme accent, which can be orange */
             .ccc-lamp { min-width: 12px; min-height: 12px; border-radius: 99px; }
             .ccc-lamp.none { background: none; }
