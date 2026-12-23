@@ -276,17 +276,47 @@ def prompt_lines(screen):
     return lines[top + 1:-1] if top is not None and lines[-1].startswith('─') and not lines[top].strip(lines[top][0]) else []
 
 
+# what Claude Code adds around a reply: how long it took, notes on the right, its banner, files it loaded
+NOISE = re.compile(r'\S \S+ for (\d+[hms] ?)+( · .*)?$|\s{16,}\S|.*[▛▜▝▘]|\s*⎿')
+
+
+def reply(lines):
+    """The end of the last thing said in a chat, from the lines above its input box: the terminal's line breaks are
+    taken out, so it flows on a card."""
+    paragraphs, note = [], ''
+    for line in lines:
+        text = line.strip()
+        # a notice of Claude Code or what a tool printed, with its next lines
+        note = ' ' if text.startswith('∷') else ' ' * 4 if text.startswith('⎿') else note if note and line.startswith(note) else ''
+        if note or NOISE.match(line) or not text.strip('─━═╌▔'):
+            paragraphs.append('')
+        elif not paragraphs or not paragraphs[-1] or re.match(r'[●❯│├└┌✻✽✶✢·*•-] |[│├└┌]|\d+[.)] ', text):
+            paragraphs.append(text)
+        else:
+            paragraphs[-1] += ' ' + text
+    said = [p for p in paragraphs if p]
+    start = max((i for i, p in enumerate(said) if p[0] in '●❯'), default=0)
+    out = []
+    for p in reversed(said[start:]):
+        if out and len(p) + sum(map(len, out)) > 320:
+            break
+        out.insert(0, p.removeprefix('● ').replace('❯ ', 'You: ', 1) if p[0] in '●❯' else p)
+    return '\n'.join(out)
+
+
 def last_output(screen, waiting):
-    """The last lines of a chat's screen (`tmux capture-pane -p`) that say something: of a waiting chat, what it asks,
-    else what is above its input box. No rules, tips, key hints and empty lines."""
+    """What a chat's screen (`tmux capture-pane -p`) says last: of a waiting chat, the lines of its question without
+    rules, tips and key hints; else the reply above its input box."""
     asked = prompt_lines(screen) if waiting else []
     lines = asked or [line.replace('\xa0', ' ').rstrip() for line in screen.splitlines()]
     rules = [i for i, line in enumerate(lines) if line.startswith('─')]
     if not asked and len(rules) > 1 and lines[rules[-2] + 1].startswith(('❯', '!')):
         lines = lines[:rules[-2]]
+    if not waiting:
+        return reply(lines)
     lines = [line for line in lines if line.strip(' ─━═╌▔') and not line.startswith('───') and not line.strip().startswith('⎿  Tip:')
              and not line.endswith('esc to cancel')]
-    return textwrap.dedent('\n'.join(lines[-12 if waiting else -4:]))
+    return textwrap.dedent('\n'.join(lines[-12:]))
 
 
 OPTION = re.compile(r'( *(?:❯ )? *)(\d+)\. (.+)')
@@ -1922,7 +1952,7 @@ class Window(Adw.ApplicationWindow):
                                       tooltip_text='Go to the next chat that needs you  (Alt+W)')
         self.btn_waiting.connect('clicked', lambda *_: self.next_waiting())
         header.pack_end(self.btn_waiting)
-        self.columns = Gtk.Box(spacing=20, homogeneous=True, margin_start=20, margin_end=20, margin_top=16, margin_bottom=16)
+        self.columns = Gtk.Box(spacing=14, homogeneous=True, margin_start=16, margin_end=16, margin_top=16, margin_bottom=16)
         # in a narrow window Go to… goes first and the board's columns stack, then the PR (a row's ⋮ opens it too), "need you"
         # and the Chat | Board switch go; Go to… and the board are in the menu too
         for width, hidden in ((900, [go]), (820, [go, slot, self.need_words, switch])):
@@ -2036,8 +2066,8 @@ class Window(Adw.ApplicationWindow):
         self.asking, self.asking_since = [], 0.0  # what the waiting cards show, and since when
         for group, colour, empty in (('waiting', 'ccc-amber', ''), ('busy', 'ccc-blue', 'No chat is working'),
                                     ('idle', '', 'No chat is idle')):
-            column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-            self.heads[group] = label('', 'heading', colour, margin_start=4)
+            column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, css_classes=['ccc-lane'])
+            self.heads[group] = label('', 'title-4', colour, margin_start=6)
             cards = self.lists[group] = Gtk.ListBox(css_classes=['ccc-board'], selection_mode=Gtk.SelectionMode.NONE)
             cards.set_placeholder(label(empty, 'ccc-sub', margin_start=4))
             cards.set_sort_func(lambda a, b: a.pos - b.pos)
@@ -2929,8 +2959,8 @@ class Window(Adw.ApplicationWindow):
         main, unread, pr = main_checkout(root), self.unread(s), self.prs.get(root)
         branch = self.branch_of(root)
         # where a chat works, unless the heads over it say so
-        at = (os.path.basename(main) + (f' › {os.path.basename(root)}' if root != main and under == 'needs' else '')
-              if under in ('needs', 'card') else '')
+        at = (os.path.basename(main) + (f' › {os.path.basename(root)}' if root != main else '')
+              if under == 'needs' else '')
         files = _counts.get(root, (0, 0, None))[2]
         stage = stage_text(self.state.get('stages', {}).get(s['sessionId']))
         mates = f" · {len(s['team'])} teammate{'s' * (len(s['team']) != 1)}" if under == 'card' and s['team'] else ''
@@ -2946,6 +2976,7 @@ class Window(Adw.ApplicationWindow):
         row.tip.set_has_tooltip(not row.more.get_active())
         row.lamp.set_css_classes(['ccc-lamp', lamp])
         (row.add_css_class if lamp == 'waiting' else row.remove_css_class)('ccc-waiting')
+        (row.add_css_class if lamp == 'unread' else row.remove_css_class)('ccc-unread')
         row.name.set_label(name)
         row.name.set_css_classes(['heading' if lamp in ('waiting', 'unread') else 'body'])
         row.age.set_label(age)
@@ -3005,12 +3036,16 @@ class Window(Adw.ApplicationWindow):
             if face != card.face:
                 card.face = face
                 self.fill_chat(card, *face)
+            main, branch = main_checkout(root), self.branch_of(root)
+            card.place.set_label(f"{os.path.basename(main)} › {'main checkout' if root == main else os.path.basename(root)}"
+                                 + (f' · branch {branch}' if branch else ''))
             card.foot.set_visible(asks)
             output, asked = self.outputs.get(s['pid'], ('', None))
             asked = asked if asks else None
             if asked != card.asked:
                 self.fill_answers(card, asked)
             output = asked['text'] if asked else output
+            card.output.set_css_classes(['monospace', 'ccc-output'] if asks else ['ccc-reply'])  # a question can hold a command
             if output != card.output.get_label():
                 card.output.set_label(output)
             card.output.set_visible(bool(output))
@@ -3042,8 +3077,10 @@ class Window(Adw.ApplicationWindow):
         line, box = card.get_child(), Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         card.set_child(None)
         card.tip = line  # on the whole card it would cover the answers
+        card.place = label('', 'caption', 'ccc-sub', ellipsize=Pango.EllipsizeMode.MIDDLE)  # its repo, worktree and branch
+        card.name.get_parent().get_parent().insert_child_after(card.place, card.name.get_parent())
         card.asked, card.answers = None, Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, visible=False)
-        card.output = label('', 'monospace', 'ccc-output', wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, lines=3,
+        card.output = label('', wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, lines=5,
                             ellipsize=Pango.EllipsizeMode.END)
         card.foot, open_chat = Gtk.Box(spacing=10), Gtk.Button(label='Open chat', css_classes=['ccc-open-chat'])
         open_chat.connect('clicked', lambda *_: card.go())
@@ -3071,7 +3108,7 @@ class Window(Adw.ApplicationWindow):
         card.answers.set_sensitive(True)
         card.answers.set_visible(bool(asked and asked['options']))
         card.more_options.set_visible(bool(asked and asked['more']))
-        card.output.set_lines(-1 if asked else 3)
+        card.output.set_lines(-1 if asked else 5)
         card.output.set_ellipsize(Pango.EllipsizeMode.NONE if asked else Pango.EllipsizeMode.END)
 
     def open_card(self, card):
@@ -3538,9 +3575,15 @@ class App(Adw.Application):
             .ccc-pills flowboxchild { padding: 0; }
             .ccc-goto { padding: 0 8px; min-height: 38px; }
             .ccc-board { background: none; }
-            .ccc-board row.ccc-chat { padding: 10px 14px 12px 14px; margin-bottom: 10px; border-radius: 12px; }
-            .ccc-board row.ccc-chat:not(.ccc-waiting) { background: alpha(currentColor, 0.08); }
-            .ccc-board row.ccc-chat:not(.ccc-waiting):hover { background: alpha(currentColor, 0.12); }
+            .ccc-lane { background: alpha(currentColor, 0.035); border-radius: 16px; padding: 12px 10px 4px 10px; }
+            .ccc-board row.ccc-chat { padding: 12px 14px; margin-bottom: 8px; border-radius: 12px;
+                                      border: 1px solid alpha(currentColor, 0.08); }
+            .ccc-board row.ccc-chat:not(.ccc-waiting) { background: alpha(currentColor, 0.06); }
+            .ccc-board row.ccc-chat:not(.ccc-waiting):hover { background: alpha(currentColor, 0.1); }
+            .ccc-board row.ccc-chat.ccc-unread { background: alpha(#3584e4, 0.16); border-color: alpha(#3584e4, 0.4); }
+            .ccc-board row.ccc-chat.ccc-unread:hover { background: alpha(#3584e4, 0.22); }
+            .ccc-board row.ccc-waiting { border-color: alpha(#f5c211, 0.4); }
+            .ccc-reply { opacity: 0.9; }
             .ccc-board row.ccc-waiting:hover { background: alpha(#f5c211, 0.22); }
             .ccc-output { background: #1d1d20; color: #dededf; border-radius: 8px; padding: 8px 12px; }
             .ccc-open-chat { min-height: 24px; }

@@ -344,8 +344,29 @@ def test_one_click():
 def test_last_output():
     box = '\n'.join([NAMED, '❯\xa0Try "fix lint errors"', RULE, '  5h 38% | Sonnet', '  ⏸ manual mode on'])
     assert ccc.last_output('● Write(a.txt)\n  ⎿  Wrote 1 line\n\n● Created a.txt\n\n✻ Cogitated for 2s\n\n' + box, False) == (
-        '● Write(a.txt)\n  ⎿  Wrote 1 line\n● Created a.txt\n✻ Cogitated for 2s')
+        'Created a.txt')
     assert ccc.last_output('✽ Galloping…\n  ⎿  Tip: Run /doctor\n\n' + box, False) == '✽ Galloping…'
+    said = """● Bash(ls)
+  ⎿  a.txt
+     b.txt
+
+● The draft PR is open.
+  - PROD: there is no migration. Everyone gets a 401 until you add a
+    pharmacy's key.
+
+  I haven't checked
+  the CI run.
+
+✻ Churned for 8m 22s · done 2:02 PM
+                                        new task? /clear to save 275.3k tokens
+∷ This conversation is also open in another terminal ("x",
+  ~/x, idle for 2h)
+
+"""
+    assert ccc.last_output(said + box, False) == ("The draft PR is open.\n- PROD: there is no migration. Everyone gets a 401 until you add a "
+                                                  "pharmacy's key.\nI haven't checked the CI run.")
+    assert ccc.last_output('● Read it.\n\n  ⎿  Loaded\n     x/CLAUDE.md\n\n' + box, False) == 'Read it.'
+    assert ccc.last_output('● Done.\n\n❯ and now\n  the tests\n\n' + box, False) == 'You: and now the tests'
     assert ccc.last_output(asks(*COMMAND, *YES_NO), True).startswith('Bash command\nList the files\nls -a')
     assert ccc.last_output('', False) == ccc.last_output('', True) == ''
 
