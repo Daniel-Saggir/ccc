@@ -355,8 +355,8 @@ def answer(s, asked, digit):
 
 
 def read_outputs(chats):
-    """{pid: (last_output, question)} of the chats with a tmux pane, read by one tmux call. A pane that is gone ends the call: the
-    chats after it are missing."""
+    """{pid: (last_output, question)} of the chats with a tmux pane, read by one tmux call. A pane that is gone has no
+    cursor flag and ends the call: it and the chats after it are missing."""
     mark, args = uuid.uuid4().hex, []
     for s in chats:
         target = s['pane'] or (s['slot'] and f"={s['slot']}:")  # as in cannot_type()
@@ -366,9 +366,10 @@ def read_outputs(chats):
     waiting = {s['pid'] for s in chats if s.get('status') == 'waiting'}
     outputs = {}
     for head, _, screen in parts:
-        pid, flag = head.split()
-        asking = int(pid) in waiting
-        outputs[int(pid)] = last_output(screen, asking), question(screen, flag != '0') if asking else None
+        pid, _, flag = head.partition(' ')
+        if flag:
+            asking = int(pid) in waiting
+            outputs[int(pid)] = last_output(screen, asking), question(screen, flag != '0') if asking else None
     return outputs
 
 
@@ -2617,9 +2618,16 @@ class Window(Adw.ApplicationWindow):
             self.again = True
         else:
             self.busy = True
-            threading.Thread(target=self.work, args=(self.current_slot(), self.act and self.act['pid'],
-                                                    self.side.get_visible() and not self.on_board(),
-                                                    self.whole.get_active(), self.on_board()), daemon=True).start()
+
+            def work(*args):
+                try:
+                    self.work(*args)
+                except Exception:
+                    GLib.idle_add(setattr, self, 'busy', False)  # this refresh is lost, not all that follow
+                    raise
+            threading.Thread(target=work, args=(self.current_slot(), self.act and self.act['pid'],
+                                               self.side.get_visible() and not self.on_board(),
+                                               self.whole.get_active(), self.on_board()), daemon=True).start()
         return True
 
     def work(self, slot, pid, shown, whole, board):
