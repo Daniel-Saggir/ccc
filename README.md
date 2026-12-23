@@ -78,7 +78,8 @@ Open CCC from the app grid, or run `ccc-app`.
 
 ### Board
 
-What waits for you, what is working and what is idle. Simple questions can be answered on the card.
+*Your turn* (chats that wait for an answer, then chats that finished and you haven't opened since), *Working* and *Idle*.
+*Your turn* is only there when it has a chat. Simple questions can be answered on the card.
 
 ![The board: three columns of chats, with answer buttons on the ones that wait](images/board.png)
 

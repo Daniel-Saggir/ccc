@@ -2025,7 +2025,7 @@ class Window(Adw.ApplicationWindow):
         # the board: a list of cards for each status
         self.cards, self.card_order, self.outputs, self.lists, self.heads = {}, None, {}, {}, {}
         self.asking, self.asking_since = [], 0.0  # what the waiting cards show, and since when
-        for group, colour, empty in (('waiting', 'ccc-amber', 'No chat needs you'), ('busy', 'ccc-blue', 'No chat is working'),
+        for group, colour, empty in (('waiting', 'ccc-amber', ''), ('busy', 'ccc-blue', 'No chat is working'),
                                     ('idle', '', 'No chat is idle')):
             column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
             self.heads[group] = label('', 'heading', colour, margin_start=4)
@@ -2958,12 +2958,17 @@ class Window(Adw.ApplicationWindow):
         self.views.set_visible_child_name('board' if board else 'chat')
         child = self.stack.get_visible_child()
         if board:
-            first = next(iter(self.cards.values()), None)
+            first = self.lists['waiting'].get_row_at_index(0) or next(iter(self.cards.values()), None)
             (first or self.btn_board).grab_focus()
         elif isinstance(child, Page):
             child.chat.grab_focus()
         self.draw_title()
         self.tick()
+
+    def column_of(self, s):
+        """A chat's column on the board: 'waiting' is Your turn, also for one that finished and wasn't opened since."""
+        group = group_of(s)
+        return 'waiting' if group == 'idle' and self.unread(s) else group
 
     def draw_board(self):
         """A card for every chat, whatever Projects filters. They live and change in place like its rows."""
@@ -2973,15 +2978,16 @@ class Window(Adw.ApplicationWindow):
         for s, root in self.every_chat():
             card = self.cards[s['pid'], s['sessionId']] = old.pop((s['pid'], s['sessionId']), None) or self.chat_card()
             card.session, card.root, card.pos = s, root, len(self.cards)
-            group = group_of(s)
+            asks = group_of(s) == 'waiting'
+            group = self.column_of(s)
             groups[group] += 1
             face = self.chat_face(root, 'card', s)
             if face != card.face:
                 card.face = face
                 self.fill_chat(card, *face)
-            card.foot.set_visible(group == 'waiting')
+            card.foot.set_visible(asks)
             output, asked = self.outputs.get(s['pid'], ('', None))
-            asked = asked if group == 'waiting' else None
+            asked = asked if asks else None
             if asked != card.asked:
                 self.fill_answers(card, asked)
             output = asked['text'] if asked else output
@@ -2989,7 +2995,7 @@ class Window(Adw.ApplicationWindow):
                 card.output.set_label(output)
             card.output.set_visible(bool(output))
             if group == 'waiting':
-                waiting.append((s['pid'], output, asked))
+                waiting.append((s['pid'], asks and output, asked))
             if card.get_parent() is not self.lists[group] and not (held and card.get_parent()):
                 focused = card.get_state_flags() & Gtk.StateFlags.FOCUS_WITHIN
                 if card.get_parent():
@@ -2999,11 +3005,12 @@ class Window(Adw.ApplicationWindow):
                     card.grab_focus()
         for card in old.values():
             card.get_parent().remove(card)
-        order = [(key, group_of(card.session)) for key, card in self.cards.items()]
+        order = [(key, self.column_of(card.session)) for key, card in self.cards.items()]
         for group, cards in self.lists.items():
             if order != self.card_order and not held:
                 cards.invalidate_sort()
-            self.heads[group].set_label(f'{dict(SHOWS)[group]} · {groups[group]}')
+            self.heads[group].set_label(f"{'Your turn' if group == 'waiting' else dict(SHOWS)[group]} · {groups[group]}")
+        self.lists['waiting'].get_parent().set_visible(self.lists['waiting'].get_row_at_index(0) is not None)  # empty: the others get its room
         self.card_order = None if held else order
         if waiting != self.asking:
             self.asking, self.asking_since = waiting, time.monotonic()
