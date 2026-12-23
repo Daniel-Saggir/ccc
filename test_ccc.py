@@ -176,6 +176,35 @@ def test_ci_chip():
     assert ccc.ci_chip(pr('CLOSED', 'passing'))[0] == 'closed'
 
 
+def test_notes():
+    lines = ['@@ -10,4 +20,5 @@ def f():', ' a', '-old', '+new', '+x', ' b', '\\ No newline at end of file', '@@ -50 +61,2 @@', ' z', '+x']
+    assert [ccc.line_number(lines, i) for i in (1, 2, 3, 4, 5, 8, 9)] == [20, 11, 21, 22, 23, 61, 62]  # a removed line: its old number
+    assert ccc.line_number(['+a', '+b'], 1) == 2  # an untracked file has no hunks
+
+    def note(line, at, text='why?'):
+        return {'file': 'src/a.py', 'line': line, 'at': at, 'text': text}
+    assert ccc.place_note(note('+x', 4), lines) == 4
+    assert ccc.place_note(note('+x', 8), lines) == 9  # the same text twice: the nearest
+    assert ccc.place_note(note('+gone', 4), lines) is ccc.place_note(note('+x', 0), []) is None
+    assert ccc.notes_message([note('-old', 2), note('+gone', 4, 'two')], [{'path': 'src/a.py', 'lines': lines}]) == (
+        'Review notes:\n  src/a.py:11, removed line "old"\n    why?\n  src/a.py, "gone"\n    two')
+    assert ccc.quoted('+' + 'y' * 300) == '"' + 'y' * 200 + '…"'
+    assert ccc.clean('a\tb\r\x1b[201~c\x03\x9b\nd é') == 'a   b[201~c\nd é'  # nothing can end the paste or press a key
+
+
+def test_has_draft():
+    """Input boxes as Claude Code 2.1.357 draws them."""
+    def box(*lines, mark='\x1b[39m❯'):
+        return '\n'.join(['● Done', '\x1b[38;5;244m' + '─' * 20 + ' my-chat ─', mark + '\xa0' + '\n'.join(lines),
+                          '\x1b[38;5;244m' + '─' * 31, '\x1b[39m  ⏸ manual mode on'])
+    grey = '\x1b[2mTry "how does <filepath> work?"\x1b[0m'
+    queued = '\x1b[2mPress up to edit queued messages\x1b[0m'
+    assert not ccc.has_draft(box('')) and not ccc.has_draft(box(grey)) and not ccc.has_draft(box(queued))
+    assert ccc.has_draft(box('a draft')) and ccc.has_draft(box('two', '  lines')) and ccc.has_draft(box('[Pasted text #1 +39 lines]'))
+    assert ccc.has_draft(box(grey, mark='\x1b[38;5;211m!'))  # shell mode: the text would be run
+    assert ccc.has_draft('') and ccc.has_draft(' Do you want to proceed?\n ❯ 1. Yes\n   2. No\n' + '─' * 31)  # not sure = yes
+
+
 if __name__ == '__main__':
     for name, test in list(globals().items()):
         if name.startswith('test_'):
