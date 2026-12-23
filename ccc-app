@@ -52,6 +52,8 @@ Alt+P   the chat's plan (Ctrl+Shift+V: preview / code)
 Ctrl+Shift+C / V   copy / paste
 Shift+drag   select text in a terminal
 
+In Projects: amber = needs you, spinner = working, blue = finished and not opened since, ring = idle
+(dashed: a background chat, with a center dot: runs outside CCC).
 Closing the window keeps every chat running.'''
 
 
@@ -196,16 +198,33 @@ def name_of(s):
     return s.get('name') or s['sessionId'][:8]
 
 
-def where(s):
-    if s.get('status') == 'waiting':
-        return 'waiting for you' + (f" · {s['waitingFor']}" if s.get('waitingFor') else '')
-    if s['slot']:
-        return s.get('status') or 'open'
-    if s.get('kind') == 'bg':
-        return 'background · ' + (s.get('status') or 'idle')
-    if s['pane']:
-        return 'in tmux · click to move here'
-    return 'in a terminal'
+def where(s, unread=False):
+    """A chat's status in words, and where it runs when that isn't a tmux session of ours."""
+    status = s.get('status')
+    return ' · '.join(filter(None, (
+        'Finished' if unread else {'waiting': 'Needs you', 'busy': 'Working', 'idle': 'Idle'}.get(status, status or 'Open'),
+        'background' if s.get('kind') == 'bg' else '' if s['slot'] else
+        'in tmux, click to move here' if s['pane'] else 'in a terminal',
+        s.get('waitingFor') if status == 'waiting' else '')))
+
+
+def lamp_of(s, unread=False):
+    """What the lamp on a chat's row shows: a spinner for 'busy', else a .ccc-lamp style."""
+    if s.get('status') in ACTIVE:
+        return s['status']
+    return 'unread' if unread else 'bg' if s.get('kind') == 'bg' else 'idle' if s['slot'] else 'away'
+
+
+def now_unread(old, status, seen):
+    """Whether a chat is unread: it stopped working or waiting while it wasn't on screen, and wasn't opened since.
+    old = its entry in state['chats'] ({}: none yet), status = its status now, seen = it is on screen."""
+    return not seen and status not in ACTIVE and bool(old.get('unread') or old.get('status') in ACTIVE)
+
+
+def chat_in(repos, slot, pid=None):
+    """The chat shown by one of our tmux sessions; of several (a split), the one with this pid, else the first."""
+    chats = [s for _, ss in repos for s in ss if slot and s['slot'] == slot]
+    return next((s for s in chats if s['pid'] == pid), chats[0] if chats else None)
 
 
 def worktrees(main):
@@ -296,9 +315,9 @@ def pr_chip(pr):
     if not pr:
         return None
     if pr['state'] in ('MERGED', 'CLOSED'):
-        return pr['state'].lower(), 'success' if pr['state'] == 'MERGED' else 'dim-label'
+        return pr['state'].lower(), 'success' if pr['state'] == 'MERGED' else 'ccc-sub'
     ci = {'failing': ' · CI ✗', 'running': ' · CI …', 'passing': ' · CI ✓'}.get(pr['checks'], '')
-    style = 'error' if pr['checks'] == 'failing' else 'dim-label' if pr['draft'] else 'accent'
+    style = {'failing': 'error', 'passing': 'success'}.get(pr['checks'], 'ccc-sub')
     return ('draft' if pr['draft'] else 'open') + ci, style
 
 
@@ -320,6 +339,7 @@ def plan_of(s):
 
 SORTS = (('waiting', 'Waiting for me first'), ('name', 'Name'), ('recent', 'Recent activity'), ('newest', 'Newest first'))
 SHOWS = (('all', 'All chats'), ('waiting', 'Waiting for me'), ('busy', 'Working'), ('idle', 'Idle'))
+ACTIVE = ('waiting', 'busy')
 RANK = {'waiting': 0, 'busy': 1, 'idle': 2}
 
 
@@ -1056,7 +1076,7 @@ class Window(Adw.ApplicationWindow):
         self.pages, self.repos, self.act = {}, [], None
         self.sig = self.diff_sig = self.team_sig = self.viewer_key = None
         self.viewer, self.open_files, self.busy, self.again = None, set(), False, False
-        self.misses = 0
+        self.misses, self.rows = 0, {}  # rows: the Projects rows, by folder or (pid, session id)
         self.trees, self.branches, self.prs, self.waiting = {}, {}, {}, None
 
         header = Adw.HeaderBar()
@@ -1099,6 +1119,7 @@ class Window(Adw.ApplicationWindow):
         self.projects = Gtk.ListBox(css_classes=['navigation-sidebar'], activate_on_single_click=True)
         self.projects.connect('row-activated', lambda _, row: self.open_session(row.session) if hasattr(row, 'session')
                               else self.fold_project(row.root) if hasattr(row, 'root') else None)
+        self.projects.set_sort_func(lambda a, b: a.pos - b.pos)
         self.projects.set_placeholder(label('No Claude chats running', 'dim-label', margin_start=12, margin_top=12))
         folder = Gtk.Button(label='New chat in folder…', css_classes=['flat'], margin_start=6, margin_end=6,
                             margin_top=6, margin_bottom=6)
@@ -1395,10 +1416,16 @@ class Window(Adw.ApplicationWindow):
                 if s['slot']:
                     page = self.pages.get(s['slot'])
                     tabs = page.tab_list() if page else chats.get(s['sessionId'], {}).get('tabs', [])
-                    chats[s['sessionId']] = {'cwd': s['cwd'], 'slot': s['slot'], 'seen': now, 'tabs': tabs}
+                    on_screen = s['slot'] == self.current_slot() and self.is_active()
+                    chats[s['sessionId']] = {'cwd': s['cwd'], 'slot': s['slot'], 'seen': now, 'tabs': tabs,
+                                             'status': s.get('status'),
+                                             'unread': now_unread(chats.get(s['sessionId'], {}), s.get('status'), on_screen)}
         for sid in [sid for sid, c in chats.items() if now - c['seen'] > 30]:
             del chats[sid]  # ponytail: a chat that exits <30 s before a reboot comes back; fine
         self.save() if self.get_mapped() else self.write_state()  # unmapped widgets report 0 sizes
+
+    def unread(self, s):
+        return self.state.get('chats', {}).get(s['sessionId'], {}).get('unread', False)
 
     # ----- chats -----
 
@@ -1413,7 +1440,7 @@ class Window(Adw.ApplicationWindow):
                 slot = new_slot(c['cwd'], f'{CLAUDE} --resume {sid}')
                 if self.state.get('last') == c['slot']:
                     self.state['last'] = slot
-                c.update(slot=slot, seen=time.time())
+                c.update(slot=slot, seen=time.time(), status=None)  # the reboot ended its work, it didn't finish
         tabs = {c['slot']: c.get('tabs') for c in chats.values()}
         for line in tmux('list-sessions', '-F', '#{session_name}\t#{session_path}').splitlines():
             slot, _, path = line.partition('\t')
@@ -1437,7 +1464,8 @@ class Window(Adw.ApplicationWindow):
         child = self.stack.get_visible_child()
         return self.act['cwd'] if self.act else child.cwd if isinstance(child, Page) else HOME
 
-    def show_slot(self, slot, cwd):
+    def show_slot(self, slot, cwd, s=None):
+        """Show a tmux session of ours; s = the chat opened in it, when known."""
         page = self.pages.get(slot)
         if not page:
             page = self.pages[slot] = Page(self, slot, cwd)
@@ -1445,7 +1473,9 @@ class Window(Adw.ApplicationWindow):
         self.stack.set_visible_child(page)
         page.chat.grab_focus()
         self.sync_term()
-        self.act = next((s for _, ss in self.repos for s in ss if s['slot'] == slot), None)
+        self.act = s or chat_in(self.repos, slot)
+        if self.act and self.unread(self.act):
+            self.state['chats'][self.act['sessionId']]['unread'] = False
         self.draw_title()
         self.sig = None
         self.tick()
@@ -1468,14 +1498,18 @@ class Window(Adw.ApplicationWindow):
         self.tick()
 
     def open_session(self, s):
+        # the slot is noted on s right away, or opening it again before the next refresh would make a second one
         if s['slot']:
-            self.show_slot(s['slot'], s['cwd'])
+            if s['pane'] and any(o['slot'] == s['slot'] and o['pid'] != s['pid'] for _, ss in self.repos for o in ss):
+                tmux('select-pane', '-t', s['pane'])  # chats in one split session: keys go to the one opened
         elif s.get('kind') == 'bg':
-            self.show_slot(new_slot(s['cwd'], f"claude attach {s.get('jobId') or s['sessionId']}", att=s['sessionId']), s['cwd'])
+            s['slot'] = new_slot(s['cwd'], f"claude attach {s.get('jobId') or s['sessionId']}", att=s['sessionId'])
         elif s['pane']:
-            self.show_slot(adopt(s['pane'], s['cwd']), s['cwd'])
+            s['slot'] = adopt(s['pane'], s['cwd'])
         else:
             self.toast(f'{name_of(s)} runs in a terminal outside tmux: open it there')
+            return
+        self.show_slot(s['slot'], s['cwd'], s)
 
     def new_chat(self, cwd=None, args=''):
         cwd = cwd or self.current_cwd()
@@ -1516,15 +1550,16 @@ class Window(Adw.ApplicationWindow):
         dialog.select_folder(self, None, done)
 
     def ring(self):
-        """The chats that can be opened, read off the Projects rows: their sort, filter and folding apply."""
-        shown = [row.session for row in self.projects.observe_children() if hasattr(row, 'session')]
-        return {s['sessionId']: s for s in shown if s['slot'] or s['pane'] or s.get('kind') == 'bg'}
+        """The rows of the chats that can be opened, by pid, as Projects shows them: sorted, filtered and folded."""
+        shown = [(row, row.session) for row in self.projects.observe_children() if hasattr(row, 'session')]
+        return {s['pid']: row for row, s in shown if s['slot'] or s['pane'] or s.get('kind') == 'bg'}
 
     def step(self, d):
         ring = self.ring()
-        sid = neighbour(list(ring), self.act and self.act['sessionId'], d)
-        if sid:
-            self.open_session(ring[sid])
+        pid = neighbour(list(ring), self.act and self.act['pid'], d)
+        if pid:
+            self.open_session(ring[pid].session)
+            self.projects.get_parent().scroll_to(ring[pid], None)
 
     def toggle_term(self, key):
         child = self.stack.get_visible_child()
@@ -1742,12 +1777,12 @@ class Window(Adw.ApplicationWindow):
             self.again = True
         else:
             self.busy = True
-            threading.Thread(target=self.work, args=(self.current_slot(),), daemon=True).start()
+            threading.Thread(target=self.work, args=(self.current_slot(), self.act and self.act['pid']), daemon=True).start()
         return True
 
-    def work(self, slot):
+    def work(self, slot, pid):
         repos = load()
-        act = next((s for _, ss in repos for s in ss if slot and s['slot'] == slot), None)
+        act = chat_in(repos, slot, pid)
         files = git_diff(act['cwd']) if act else []
         view = None
         if act and subprocess.run(['tmux', '-L', f"claude-swarm-{act['pid']}", 'has-session'],
@@ -1769,16 +1804,16 @@ class Window(Adw.ApplicationWindow):
         missed = (slot == self.current_slot() and not act and self.act is not None
                   and self.act['slot'] == slot and self.misses == 0)
         self.misses = 1 if missed else 0
-        if not missed:
+        # one begun before another chat was opened doesn't know that chat's tmux session yet: the next one is due already
+        if not missed and slot == self.current_slot():
             self.repos = repos
             self.remember()
             self.notify_waiting()
-            if slot == self.current_slot():
-                self.act = act
-                self.draw_title()
-                self.draw_diff(files)
-                self.draw_team(view)
-                self.draw_stats(files)
+            self.act = act
+            self.draw_title()
+            self.draw_diff(files)
+            self.draw_team(view)
+            self.draw_stats(files)
             self.draw_projects()
         if self.again:
             self.again = False
@@ -1839,20 +1874,20 @@ class Window(Adw.ApplicationWindow):
         self.draw_projects()
 
     def draw_projects(self):
-        slot = self.current_slot()
+        here = self.act and self.act['pid']
         groups = arrange(self.repos, self.finished, self.state.get('sort', 'waiting'), self.state.get('show', 'all'),
                          self.state.get('finished-last', True), self.filter.get_text())
         folded = set(self.state.get('collapsed', []))
         text = self.filter.get_text().lower()
         listed = self.state.get('show', 'all') == 'all'  # worktrees without chats only under "All chats"
-        sig = (slot, folded, text, listed, self.trees, self.branches, [pr_chip(pr) for pr in self.prs.values()],
-               [(root, root in self.finished, [(s['sessionId'], name_of(s), where(s), self.state.get('stages', {}).get(s['sessionId'])) for s in ss]) for root, ss in groups])
+        sig = (here, folded, text, listed, self.trees, self.branches, [pr_chip(pr) for pr in self.prs.values()],
+               [(root, root in self.finished, [(s['sessionId'], s['pid'], s['slot'], s['pane'], name_of(s), where(s, self.unread(s)),
+                                                self.state.get('stages', {}).get(s['sessionId'])) for s in ss]) for root, ss in groups])
         if sig == self.sig:
             return
         self.sig = sig
         waiting = sum(1 for _, ss in self.repos for s in ss if s.get('status') == 'waiting')
         self.projects_title.set_label(f'Projects · {waiting} waiting' if waiting else 'Projects')
-        self.projects.remove_all()
         repos = {}  # main checkout -> [(root, chats)]: the repo itself, then its worktrees
         for root, ss in groups:
             repos.setdefault(main_checkout(root), []).append((root, ss))
@@ -1866,93 +1901,143 @@ class Window(Adw.ApplicationWindow):
             rows.append((repo, own, False, [s for _, ss in trees for s in ss]))
             if repo not in folded:
                 rows += [(root, ss, True, ss) for root, ss in trees[1:]]
+        # a row lives as long as its repo, worktree or chat is listed, so its open menu, focus and spinner survive
+        old, self.rows = self.rows, {}
+
+        def place(key, make):
+            row = self.rows[key] = old.pop(key, None) or make()
+            row.pos = len(self.rows)
+            return row
         for root, ss, worktree, under in rows:
-            # a tree: the repo, then its own chats and its worktrees one step in, a worktree's chats two steps in
-            indent = 18 if worktree else 0
-            head = Gtk.Box(spacing=6, margin_top=4 if worktree else 10, margin_start=indent,
-                           css_classes=['ccc-branch'] if worktree else [])
-            head.append(Gtk.Image(icon_name='pan-end-symbolic' if root in folded else 'pan-down-symbolic'))
-            head.append(label(os.path.basename(root) or root, 'heading', *([] if under else ['dim-label']), hexpand=True,
-                              ellipsize=Pango.EllipsizeMode.END, tooltip_text=root))
-            branch = self.branches.get(root)
-            if branch and branch != os.path.basename(root):
-                head.append(label(branch, 'dim-label', 'caption', ellipsize=Pango.EllipsizeMode.END, max_width_chars=14,
-                                  tooltip_text=f'Branch {branch}'))
-            if root in folded:
-                if any(s.get('status') == 'waiting' for s in under):
-                    head.append(label('●', 'warning', 'ccc-pulse', tooltip_text='A chat here is waiting for you'))
-                head.append(label(str(len(under)), 'dim-label', 'caption'))
-            if root in self.finished:
-                head.add_css_class('dim-label')
-            chip = pr_chip(self.prs.get(root))
-            if chip:
-                head.append(label(chip[0], 'caption', chip[1], tooltip_text=self.prs[root]['url']))
-            add = Gtk.Button(icon_name='list-add-symbolic', tooltip_text=f'New chat in {os.path.basename(root)}',
-                             css_classes=['flat', 'circular'])
-            add.connect('clicked', lambda *_, root=root: self.new_named_chat(cwd=root))
-            head.append(add)
-            merged = [path for path, _ in self.trees.get(root, []) if path in self.finished]
-            if worktree:
-                tree = Gtk.Button(icon_name='user-trash-symbolic', tooltip_text=f'Delete worktree {os.path.basename(root)}',
-                                  css_classes=['flat', 'circular'])
-                tree.connect('clicked', lambda *_, root=root: self.delete_worktrees([root]))
-                head.append(tree)
-            elif os.path.isdir(os.path.join(root, '.git')):
-                tree = Gtk.Button(icon_name='folder-new-symbolic', tooltip_text=f'New chat in a new worktree of {os.path.basename(root)}',
-                                  css_classes=['flat', 'circular'])
-                tree.connect('clicked', lambda *_, root=root: self.new_worktree(root))
-                head.append(tree)
-            if merged:
-                clean = Gtk.Button(icon_name='edit-clear-all-symbolic', tooltip_text=f'Clean up {len(merged)} merged worktree(s)',
-                                   css_classes=['flat', 'circular'])
-                clean.connect('clicked', lambda *_, merged=merged: self.delete_worktrees(merged))
-                head.append(clean)
-            row = Gtk.ListBoxRow(child=head, selectable=False, tooltip_text='Click to fold / unfold')
-            row.root = root
-            self.projects.append(row)
+            self.fill_head(place(root, lambda: self.head_row(root, worktree)), under, root in folded)
             for s in [] if root in folded else ss:
-                box = Gtk.Box(spacing=10, margin_start=indent + 18, css_classes=['ccc-branch'])
-                status = s.get('status')
-                box.append(label('●', *{'waiting': ('warning', 'ccc-pulse'), 'busy': ('accent',)}.get(status, ('success',))))
-                text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True)
-                text.append(label(name_of(s), 'heading' if status == 'waiting' else 'body', ellipsize=Pango.EllipsizeMode.END))
-                text.append(label(where(s), 'dim-label', 'caption', ellipsize=Pango.EllipsizeMode.END))
-                box.append(text)
-                stage = self.state.get('stages', {}).get(s['sessionId'])
-                menu = Gio.Menu()
-                for key, name in [*STAGES.items(), ('', 'None')]:
-                    if key == 'qa':  # QA runs on one of the stage envs: stored as qa0 … qa11
-                        envs = Gio.Menu()
-                        for n in range(12):
-                            envs.append(f'Stage {n}', f"win.stage::{s['sessionId']}:qa{n}")
-                        menu.append_submenu(name, envs)
-                    else:
-                        menu.append(name, f"win.stage::{s['sessionId']}:{key}")
-                pick = Gtk.MenuButton(menu_model=menu, valign=Gtk.Align.CENTER, tooltip_text='Stage')
-                base = (stage or '').rstrip('0123456789')
-                if base in STAGES:
-                    tag = Gtk.Box(spacing=5)
-                    tag.append(Gtk.Box(valign=Gtk.Align.CENTER, css_classes=['ccc-dot']))
-                    tag.append(label(STAGES[base] + (f' · {stage[len(base):]}' if stage != base else '')))
-                    pick.set_child(tag)
-                    pick.set_css_classes(['flat', 'ccc-stage', f'ccc-stage-{base}'])
-                else:
-                    pick.set_icon_name('emoji-flags-symbolic')
-                    pick.set_css_classes(['flat', 'circular'])
-                box.append(pick)
-                edit = Gtk.Button(icon_name='document-edit-symbolic', tooltip_text='Rename chat',
-                                  css_classes=['flat', 'circular'], valign=Gtk.Align.CENTER)
-                edit.connect('clicked', lambda *_, s=s: self.rename(s))
-                box.append(edit)
-                close = Gtk.Button(icon_name='window-close-symbolic', tooltip_text='Close chat',
-                                   css_classes=['flat', 'circular'], valign=Gtk.Align.CENTER)
-                close.connect('clicked', lambda *_, s=s: self.close_chat(s))
-                box.append(close)
-                row = Gtk.ListBoxRow(child=box, css_classes=['ccc-waiting'] if status == 'waiting' else [])
-                row.session = s
+                self.fill_chat(place((s['pid'], s['sessionId']), lambda: self.chat_row(s['sessionId'])), s, worktree)
+        for row in old.values():
+            self.projects.remove(row)
+        for row in self.rows.values():
+            if not row.get_parent():
                 self.projects.append(row)
-                if slot and s['slot'] == slot:
-                    self.projects.select_row(row)
+        if any(row.pick.get_active() for row in self.rows.values() if hasattr(row, 'session')):
+            self.sig = None  # a menu closes when its row moves out of view: put the rows in order once it's closed
+        else:
+            self.projects.invalidate_sort()  # moves rows by pos without taking them out of the list
+        self.projects.select_row(next((row for key, row in self.rows.items() if key[0] == here), None))
+
+    def head_row(self, root, worktree):
+        """A repo or worktree row. A tree: the repo, then its own chats and its worktrees one step in, a worktree's
+        chats two steps in."""
+        name = os.path.basename(root) or root
+        head = Gtk.Box(spacing=6, margin_top=4 if worktree else 10, margin_start=18 if worktree else 0,
+                       css_classes=['ccc-branch'] if worktree else [])
+        row = Gtk.ListBoxRow(child=head, selectable=False, tooltip_text='Click to fold / unfold')
+        row.root, row.merged = root, []
+        row.arrow = Gtk.Image()
+        row.name = label(name, 'heading', hexpand=True, ellipsize=Pango.EllipsizeMode.END, tooltip_text=root)
+        row.branch = label('', 'dim-label', 'caption', ellipsize=Pango.EllipsizeMode.END, max_width_chars=14)
+        row.alert = Gtk.Box(valign=Gtk.Align.CENTER, css_classes=['ccc-lamp', 'waiting'],
+                            tooltip_text='A chat here is waiting for you')
+        row.count = label('', 'dim-label', 'caption')
+        row.chip = label('')
+        add = Gtk.Button(icon_name='list-add-symbolic', tooltip_text=f'New chat in {name}', css_classes=['flat', 'circular'])
+        add.connect('clicked', lambda *_: self.new_named_chat(cwd=root))
+        if worktree:
+            row.tree = Gtk.Button(icon_name='user-trash-symbolic', tooltip_text=f'Delete worktree {name}',
+                                  css_classes=['flat', 'circular'])
+            row.tree.connect('clicked', lambda *_: self.delete_worktrees([root]))
+        else:
+            row.tree = Gtk.Button(icon_name='folder-new-symbolic', tooltip_text=f'New chat in a new worktree of {name}',
+                                  css_classes=['flat', 'circular'], visible=os.path.isdir(os.path.join(root, '.git')))
+            row.tree.connect('clicked', lambda *_: self.new_worktree(root))
+        row.clean = Gtk.Button(icon_name='edit-clear-all-symbolic', css_classes=['flat', 'circular'])
+        row.clean.connect('clicked', lambda *_: self.delete_worktrees(row.merged))
+        for w in (row.arrow, row.name, row.branch, row.alert, row.count, row.chip, add, row.tree, row.clean):
+            head.append(w)
+        return row
+
+    def fill_head(self, row, under, folded):
+        """What can change on a repo or worktree row; under = the chats a folded one hides."""
+        root = row.root
+        row.arrow.set_from_icon_name('pan-end-symbolic' if folded else 'pan-down-symbolic')
+        row.name.set_css_classes(['heading'] if under else ['heading', 'dim-label'])
+        branch = self.branches.get(root)
+        row.branch.set_visible(bool(branch) and branch != os.path.basename(root))
+        row.branch.set_label(branch or '')
+        row.branch.set_tooltip_text(f'Branch {branch}')
+        row.alert.set_visible(folded and any(s.get('status') == 'waiting' for s in under))
+        row.count.set_visible(folded)
+        row.count.set_label(str(len(under)))
+        (row.get_child().add_css_class if root in self.finished else row.get_child().remove_css_class)('dim-label')
+        chip = pr_chip(self.prs.get(root))
+        row.chip.set_visible(bool(chip))
+        if chip:
+            row.chip.set_label(chip[0])
+            row.chip.set_css_classes(['caption', chip[1]])
+            row.chip.set_tooltip_text(self.prs[root]['url'])
+        row.merged = [path for path, _ in self.trees.get(root, []) if path in self.finished]
+        row.clean.set_visible(bool(row.merged))
+        row.clean.set_tooltip_text(f'Clean up {len(row.merged)} merged worktree(s)')
+
+    def chat_row(self, sid):
+        box = Gtk.Box(spacing=10, css_classes=['ccc-branch'])
+        row = Gtk.ListBoxRow(child=box)
+        row.stage = None
+        lamp = Gtk.Box(width_request=16, valign=Gtk.Align.CENTER, hexpand=False)  # set, or it takes over its child's
+        row.lamp, row.spinner = Gtk.Box(halign=Gtk.Align.CENTER, hexpand=True), Gtk.Spinner()
+        lamp.append(row.lamp)
+        lamp.append(row.spinner)
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True)
+        row.name = label('', ellipsize=Pango.EllipsizeMode.END)
+        row.where = label('', 'caption', 'ccc-sub', ellipsize=Pango.EllipsizeMode.END)
+        text.append(row.name)
+        text.append(row.where)
+        menu = Gio.Menu()
+        for key, name in [*STAGES.items(), ('', 'None')]:
+            if key == 'qa':  # QA runs on one of the stage envs: stored as qa0 … qa11
+                envs = Gio.Menu()
+                for n in range(12):
+                    envs.append(f'Stage {n}', f'win.stage::{sid}:qa{n}')
+                menu.append_submenu(name, envs)
+            else:
+                menu.append(name, f'win.stage::{sid}:{key}')
+        row.pick = Gtk.MenuButton(menu_model=menu, valign=Gtk.Align.CENTER, tooltip_text='Stage')
+        edit = Gtk.Button(icon_name='document-edit-symbolic', tooltip_text='Rename chat',
+                          css_classes=['flat', 'circular'], valign=Gtk.Align.CENTER)
+        edit.connect('clicked', lambda *_: self.rename(row.session))
+        close = Gtk.Button(icon_name='window-close-symbolic', tooltip_text='Close chat',
+                           css_classes=['flat', 'circular'], valign=Gtk.Align.CENTER)
+        close.connect('clicked', lambda *_: self.close_chat(row.session))
+        for w in (lamp, text, row.pick, edit, close):
+            box.append(w)
+        return row
+
+    def fill_chat(self, row, s, worktree):
+        """What can change on a chat's row."""
+        row.session = s
+        lamp = lamp_of(s, self.unread(s))
+        row.get_child().set_margin_start(36 if worktree else 18)
+        row.lamp.set_visible(lamp != 'busy')
+        row.lamp.set_css_classes(['ccc-lamp', lamp])
+        row.spinner.set_visible(lamp == 'busy')
+        row.spinner.set_spinning(lamp == 'busy')
+        row.name.set_label(name_of(s))
+        row.name.set_css_classes(['heading' if lamp in ('waiting', 'unread') else 'body'])
+        row.where.set_label(where(s, self.unread(s)))
+        row.where.get_parent().set_tooltip_text(f'{name_of(s)}\n{row.where.get_label()}')
+        (row.add_css_class if lamp == 'waiting' else row.remove_css_class)('ccc-waiting')
+        stage = self.state.get('stages', {}).get(s['sessionId']) or 'none'
+        if stage == row.stage:
+            return
+        row.stage = stage
+        base = stage.rstrip('0123456789')
+        if base in STAGES:
+            tag = Gtk.Box(spacing=5)
+            tag.append(Gtk.Box(valign=Gtk.Align.CENTER, css_classes=['ccc-dot']))
+            tag.append(label(STAGES[base] + (f' · {stage[len(base):]}' if stage != base else '')))
+            row.pick.set_child(tag)
+            row.pick.set_css_classes(['flat', 'ccc-stage', f'ccc-stage-{base}'])
+        else:
+            row.pick.set_icon_name('emoji-flags-symbolic')
+            row.pick.set_css_classes(['flat', 'circular'])
 
     def draw_diff(self, files):
         sig = [(f['path'], f['status'], f['lines']) for f in files]
@@ -2072,10 +2157,19 @@ class App(Adw.Application):
                                 transition: background 120ms ease-out; }
             paned > separator:hover, paned > separator.ccc-hot { background: @accent_bg_color; }
             .ccc-branch { border-left: 1px solid alpha(currentColor, 0.18); padding-left: 8px; }
-            row.ccc-waiting { background: alpha(@warning_color, 0.16); box-shadow: inset 3px 0 @warning_color; }
-            row.ccc-waiting:selected { background: alpha(@warning_color, 0.26); }
-            @keyframes ccc-pulse { from { opacity: 1; } to { opacity: 0.2; } }
-            .ccc-pulse { animation: ccc-pulse 0.8s ease-in-out infinite alternate; }
+            row.ccc-waiting { background: alpha(#f5c211, 0.16); box-shadow: inset 3px 0 mix(#f5c211, @window_fg_color, 0.3); }
+            row.ccc-waiting:selected { background: alpha(#f5c211, 0.26); }
+            .ccc-sub { opacity: 0.8; }
+            /* a chat's status; never the theme accent, which can be orange */
+            .ccc-lamp { min-width: 12px; min-height: 12px; border-radius: 99px; }
+            .ccc-lamp.waiting { background: mix(#f5c211, @window_fg_color, 0.3); }
+            .ccc-lamp.unread { background: mix(#3584e4, @window_fg_color, 0.2); }
+            row spinner { color: mix(#3584e4, @window_fg_color, 0.2); }
+            .ccc-lamp.idle, .ccc-lamp.bg, .ccc-lamp.away { min-width: 8px; min-height: 8px;
+                                                           border: 2px solid alpha(currentColor, 0.6); }
+            .ccc-lamp.bg { border-style: dashed; }
+            .ccc-lamp.away { min-width: 4px; min-height: 4px; padding: 2px;
+                             background: alpha(currentColor, 0.6); background-clip: content-box; }
             .ccc-tab { border-radius: 6px; padding: 1px 2px 1px 10px; }
             .ccc-tab:hover { background: alpha(currentColor, 0.07); }
             .ccc-tab.active { background: alpha(currentColor, 0.15); }
