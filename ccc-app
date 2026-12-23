@@ -274,19 +274,27 @@ def last_output(screen, waiting):
     rules = [i for i, line in enumerate(lines) if line.startswith('─')]
     if not asked and len(rules) > 1 and lines[rules[-2] + 1].startswith(('❯', '!')):
         lines = lines[:rules[-2]]
-    lines = [line for line in lines if line.strip(' ─━═╌▔') and not line.strip().startswith('⎿  Tip:')
+    lines = [line for line in lines if line.strip(' ─━═╌▔') and not line.startswith('───') and not line.strip().startswith('⎿  Tip:')
              and not line.endswith('esc to cancel')]
     return textwrap.dedent('\n'.join(lines[-12 if waiting else -4:]))
 
 
 OPTION = re.compile(r'( *(?:❯ )? *)(\d+)\. (.+)')
 HINTS = re.compile(r'((tab to amend|enter to confirm|(↑/↓ to navigate · )?enter to select|ctrl\+g to edit in [^·]+ · [^·]+) · )?esc to cancel')
-TYPED = ('Type something else', 'Tell Claude what to change')  # their digit only opens a text field
+TYPED = ('type something else', 'tell claude what to change')  # their digit only opens a text field
+LASTING = re.compile(r"^yes, and\b|auto mode|accept edits|all edits|don.?t ask|\balways\b|this session|bypass")
+
+
+def one_click(option):
+    """Whether an option may be a button on a card: not if it allows more than this once, or needs typing."""
+    text = ' '.join(option.lower().split())
+    return not text.startswith(TYPED) and not LASTING.search(text)
 
 
 def question(screen, typing=False):
     """The question a waiting chat asks, if pressing one digit answers it: {'lines': all of it as on the screen, 'text':
-    what is asked, 'options': [(digit, text)]}, else None. typing: the cursor is shown, so a digit would be typed.
+    what is asked, 'options': [(digit, text)] for its buttons, 'more': whether it has others}, else None. typing: the
+    cursor is shown, so a digit would be typed.
     Only what is known for sure passes: one group of options 1 to n with one ❯, the known key hints, no checkboxes, no
     question of several parts, nothing cut off. Checked against recordings of Claude Code 2.1.357."""
     lines = prompt_lines(screen)
@@ -294,7 +302,7 @@ def question(screen, typing=False):
     # ponytail: a long one isn't shown in full on a card, so it can't be answered there
     if typing or len(said) < 4 or sum(map(bool, said)) > 20 or said[-2] or not HINTS.fullmatch(said[-1].strip()):
         return None
-    if any(re.search(r'… \+?\d+ (more )?lines?', line) for line in said):
+    if any(re.search(r'[…↑] \+?\d+ (more )?lines?', line) for line in said):
         return None  # Claude itself left something out
     if said[0].strip().startswith('Ask') and not said[0].strip().startswith('Ask · '):
         return None  # the tabs of several parts
@@ -318,8 +326,8 @@ def question(screen, typing=False):
     if not 2 <= len(options) <= 9 or cursors != 1:
         return None
     text = [line for line in body[:first] if line.strip(' ╌─')]
-    return {'lines': lines, 'text': textwrap.dedent('\n'.join(text)),
-            'options': [(digit, text) for digit, text in options if text.split('\n')[0] not in TYPED]}
+    buttons = [(digit, option) for digit, option in options if one_click(option)]
+    return {'lines': lines, 'text': textwrap.dedent('\n'.join(text)), 'options': buttons, 'more': len(buttons) < len(options)}
 
 
 def answer(s, asked, digit):
@@ -2925,7 +2933,7 @@ class Window(Adw.ApplicationWindow):
             if face != card.face:
                 card.face = face
                 self.fill_chat(card, *face)
-            card.open.set_visible(group == 'waiting')
+            card.foot.set_visible(group == 'waiting')
             output, asked = self.outputs.get(s['pid'], ('', None))
             asked = asked if group == 'waiting' else None
             if asked != card.asked:
@@ -2963,9 +2971,12 @@ class Window(Adw.ApplicationWindow):
         card.asked, card.answers = None, Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, visible=False)
         card.output = label('', 'monospace', 'ccc-output', wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, lines=3,
                             ellipsize=Pango.EllipsizeMode.END)
-        card.open = Gtk.Button(label='Open chat', halign=Gtk.Align.START, css_classes=['ccc-open-chat'])
-        card.open.connect('clicked', lambda *_: card.go())
-        for w in (line, card.output, card.answers, card.open):
+        card.foot, open_chat = Gtk.Box(spacing=10), Gtk.Button(label='Open chat', css_classes=['ccc-open-chat'])
+        open_chat.connect('clicked', lambda *_: card.go())
+        card.more_options = label('More options in the chat', 'caption', 'ccc-sub', visible=False)
+        card.foot.append(open_chat)
+        card.foot.append(card.more_options)
+        for w in (line, card.output, card.answers, card.foot):
             box.append(w)
         card.set_child(box)
         return card
@@ -2980,7 +2991,8 @@ class Window(Adw.ApplicationWindow):
             button.connect('clicked', lambda *_, digit=digit: self.answer(card, asked, digit))
             card.answers.append(button)
         card.answers.set_sensitive(True)
-        card.answers.set_visible(bool(asked))
+        card.answers.set_visible(bool(asked and asked['options']))
+        card.more_options.set_visible(bool(asked and asked['more']))
         card.output.set_lines(-1 if asked else 3)
         card.output.set_ellipsize(Pango.EllipsizeMode.NONE if asked else Pango.EllipsizeMode.END)
 
