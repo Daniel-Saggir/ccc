@@ -89,6 +89,93 @@ def test_chat_in():
     assert ccc.chat_in([], 'ccc-app-1', 1) is None
 
 
+def rows(repos, trees={}, finished=(), folded=(), **kw):
+    """layout()'s rows, short: a chat as 'name under', a head as 'kind folder extra'."""
+    ccc._mains.update({root: '/r' if root.startswith('/r') else root for root, _ in repos})
+    out = []
+    for kind, what, *more in ccc.layout(repos, trees, set(finished), set(folded), **kw):
+        out.append(f"{what['name']} {more[1]}" if kind == 'chat' else ' '.join([kind, os.path.basename(what), *map(str, more)]))
+    return out
+
+
+def test_layout():
+    idle, busy, wait = chat(name='idle'), chat(name='busy', status='busy'), chat(name='wait', status='waiting')
+    assert rows([]) == []
+    # a repo's own chat, a worktree with one chat, one with two of which one waits, and one without
+    repos = [('/r', [idle]), ('/r/one', [busy]), ('/r/two', [wait, chat(name='b')])]
+    trees = {'/r': [('/r/one', 'one'), ('/r/two', 'x/two'), ('/r/none', '')]}
+    whole = ['needs needs 1', 'wait needs', 'repo r 3', 'busy repo', 'tree two 1', 'b tree', 'idle repo', 'bare none']
+    assert rows(repos, trees) == whole
+    assert rows(repos, trees, sort='name') == ['needs needs 1', 'wait needs', 'repo r 3', 'busy repo', 'idle repo', 'tree two 1', 'b tree', 'bare none']
+    assert rows(repos, trees, folded=['needs']) == [whole[0], *whole[2:]]
+    assert rows(repos, trees, folded=['/r']) == whole[:3]
+    assert rows(repos, trees, folded=['/r/two']) == [r for r in whole if r != 'b tree']
+    assert rows(repos, trees, folded=['/r/one', '/gone']) == whole              # one chat: nothing to fold; an old state file
+    # the filter chips leave out the worktrees without a chat
+    assert rows(repos, trees, show='waiting') == ['needs needs 1', 'wait needs']
+    assert rows(repos, trees, show='busy') == ['repo r 1', 'busy repo']
+    assert rows(repos, trees, show='idle') == ['repo r 2', 'tree two 1', 'b tree', 'idle repo']
+    # a search: chats by name, repo, folder; worktrees by folder and branch
+    assert rows(repos, trees, text='ONE') == ['repo r 1', 'busy repo', 'bare none']
+    assert rows([('/r', [idle])], trees, text='x/two') == ['repo r 0', 'bare two']
+    assert rows(repos, trees, text='zzz') == []
+    # merged worktrees: only those without a chat, also when that chat waits or is filtered out; they start folded
+    merged = {'/r': [('/r/one', ''), ('/r/m1', ''), ('/r/m2', '')]}
+    assert rows([('/r/one', [wait])], merged, ['/r/one', '/r/m1', '/r/m2']) == ['needs needs 1', 'wait needs', 'repo r 0', "merged r ['/r/m1', '/r/m2']"]
+    assert rows([('/r/one', [idle])], merged, ['/r/one', '/r/m1'], ['merged:/r'])[-3:] == ['bare m2', "merged r ['/r/m1']", 'bare m1']
+    assert rows([('/r/one', [idle])], merged, ['/r/one', '/r/m1'], text='m1') == ['repo r 0', "merged r ['/r/m1']", 'bare m1']
+    # a finished worktree goes last, unless that is switched off
+    two = [('/r/a', [chat(name='a')]), ('/r/b', [chat(name='b')])]
+    assert rows(two, finished=['/r/a']) == ['repo r 2', 'b repo', 'a repo']
+    assert rows(two, finished=['/r/a'], finished_last=False) == ['repo r 2', 'a repo', 'b repo']
+    # repos follow their first chat; a repo whose only chat waits keeps its head
+    assert rows([('/a', [idle]), ('/b', [busy]), ('/c', [wait])]) == ['needs needs 1', 'wait needs', 'repo b 1', 'busy repo', 'repo a 1', 'idle repo', 'repo c 0']
+    new, old = chat(name='new', startedAt=2, statusUpdatedAt=1), chat(name='old', startedAt=1, statusUpdatedAt=2)
+    assert rows([('/r', [old, new])], sort='newest')[1:] == ['new repo', 'old repo']
+    assert rows([('/r', [new, old])], sort='recent')[1:] == ['old repo', 'new repo']
+
+
+def test_chip_counts():
+    repos = [('/r', [chat(name='a', status='waiting'), chat(name='b', status='busy')]), ('/s', [chat(name='c', status=None), chat(name='d', status='shell')])]
+    assert ccc.chip_counts(repos) == {'all': 4, 'waiting': 1, 'busy': 1, 'idle': 2}
+    assert ccc.chip_counts(repos, 'B') == {'all': 1, 'waiting': 0, 'busy': 1, 'idle': 0}
+    assert ccc.chip_counts([]) == {'all': 0, 'waiting': 0, 'busy': 0, 'idle': 0}
+
+
+def test_age_text():
+    now = 1_000_000
+    ages = [ccc.age_text((now - s) * 1000, now) for s in (0, 59, 60, 3599, 3600, 86399, 86400, 9 * 86400, -30)]
+    assert ages == ['now', 'now', '1m', '59m', '1h', '23h', '1d', '9d', 'now']  # the last: a clock that is a bit ahead
+    assert ccc.age_text(None, now) == ccc.age_text(0, now) == ''
+
+
+def test_stage_text():
+    assert [ccc.stage_text(s) for s in ('local', 'review', 'prod')] == [('local', 'Local'), ('review', 'Review'), ('prod', 'Prod')]
+    assert ccc.stage_text('qa0') == ('qa', 'QA 0') and ccc.stage_text('qa11') == ('qa', 'QA 11')
+    assert ccc.stage_text(None) is ccc.stage_text('') is ccc.stage_text('unknown') is None
+
+
+def test_next_counts():
+    now, idle, busy = 1000, (5, False), (5, True)
+    assert ccc.next_counts({}, {}, now) == []
+    assert ccc.next_counts({'a': idle, 'b': idle, 'c': idle}, {}, now) == ['a', 'b']                 # two at most
+    assert ccc.next_counts({'a': idle, 'b': busy}, {'a': (now - 59, 5, 1), 'b': (now - 14, 5, 1)}, now) == []
+    assert ccc.next_counts({'a': idle, 'b': busy}, {'a': (now - 60, 5, 1), 'b': (now - 15, 5, 1)}, now) == ['a', 'b']
+    counts = {'old': (now - 900, 5, 1), 'older': (now - 990, 5, 1), 'changed': (now - 1, 4, 1)}
+    assert ccc.next_counts({'old': idle, 'older': idle, 'changed': idle}, counts, now) == ['changed', 'older']
+    assert ccc.next_counts({'old': idle, 'changed': idle, 'new': idle}, counts, now) == ['new', 'changed']
+
+
+def test_ci_chip():
+    def pr(state='OPEN', checks=None):
+        return {'state': state, 'draft': False, 'url': '', 'checks': checks}
+    assert ccc.ci_chip(None) is ccc.ci_chip(pr()) is ccc.ci_chip(pr(checks='running')) is None
+    assert ccc.ci_chip(pr(checks='failing')) == ('CI ✗', 'error')
+    assert ccc.ci_chip(pr(checks='passing')) == ('CI ✓', 'success')
+    assert ccc.ci_chip(pr('MERGED', 'failing')) == ('merged', 'success')
+    assert ccc.ci_chip(pr('CLOSED', 'passing'))[0] == 'closed'
+
+
 if __name__ == '__main__':
     for name, test in list(globals().items()):
         if name.startswith('test_'):
