@@ -51,8 +51,9 @@ Open CCC from the app grid, or run `ccc-app`.
     so the chat starts with your settings and the services can run.
   - A repo's merged worktrees without a chat fold into one row, *N merged worktrees*: click it to see them,
     or *Clean up…* to delete them all.
-  - *Clean up…* and *Delete worktree…* (in ⋮) ask first, then close the worktree's chats, skip a worktree with
-    uncommitted files, and can delete the branch too.
+  - *Clean up…* and *Delete worktree…* (in ⋮) ask first, then close the worktree's chats. A worktree is kept when it
+    has uncommitted files, a chat you weren't asked about, or another branch by then. They can delete the branch too,
+    except when it has commits that are neither pushed nor in its merged pull request.
 - **Changes:** the chat's `git diff`, file by file.
 - **Teammates:** a chat's agent team, live in tmux panes.
 - **Plan:** Alt+P shows the chat's plan file.
