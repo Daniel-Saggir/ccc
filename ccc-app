@@ -698,15 +698,21 @@ def chip_counts(repos, text=''):
     return {'all': len(groups), **{group: groups.count(group) for group in RANK}}
 
 
+def fold_key(kind, what):
+    """What a head is remembered by when it is folded: its folder, which a repo shares with its main checkout."""
+    return f'merged:{what}' if kind == 'merged' else f'main:{what}' if kind == 'tree' and main_checkout(what) == what else what
+
+
 def layout(repos, trees, finished, folded, sort='waiting', show='all', finished_last=True, text=''):
     """The rows of the Projects list, top to bottom:
     ('needs', 'needs', chats)  the head of the waiting chats of all repos, which are listed only there
     ('repo', main, chats)      a repo's head, over its chats, worktrees and merged worktrees
-    ('tree', root, chats)      the head of a worktree with two or more chats
+    ('tree', root, chats)      the head of a worktree with chats, or of the main checkout; chats that wait aren't counted
     ('chat', s, root, under)   under = the kind of head it is listed under
     ('bare', root)             a worktree without a chat
     ('merged', main, roots)    the merged worktrees without a chat, which start folded
-    folded = the heads to fold, by the second field; 'merged:' + main unfolds that one."""
+    folded = the heads to fold, by fold_key(); 'merged:' + main unfolds that one. A repo that isn't in trees (a plain
+    folder) has its chats right under its head."""
     def key(s):
         return {'waiting': (RANK[group_of(s)], name_of(s).lower()), 'name': name_of(s).lower(),
                 'recent': -(s.get('statusUpdatedAt') or 0), 'newest': -(s.get('startedAt') or 0)}[sort]
@@ -724,11 +730,14 @@ def layout(repos, trees, finished, folded, sort='waiting', show='all', finished_
         for root, (total, ss) in roots.items():
             count += len(ss)
             last = finished_last and root in finished
-            if ss and root != main and total > 1:
-                items.append(((last, os.path.basename(root).lower() if sort == 'name' else key(ss[0])), [('tree', root, len(ss))] +
-                              ([] if root in folded else [('chat', s, root, 'tree') for s in ss])))
+            if root != main or main in trees:
+                if ss or (total and show == 'all' and not text):  # all its chats wait: it is still listed
+                    name = '' if root == main else os.path.basename(root).lower()
+                    order = (last, not ss, name if sort == 'name' or not ss else key(ss[0]))
+                    items.append((order, [('tree', root, len(ss))] +
+                                  ([] if fold_key('tree', root) in folded else [('chat', s, root, 'tree') for s in ss])))
             else:
-                items += [((last, key(s)), [('chat', s, root, 'repo')]) for s in ss]
+                items += [((last, False, key(s)), [('chat', s, root, 'repo')]) for s in ss]
         items.sort(key=lambda item: item[0])
         empty = sorted(path for path, branch in trees.get(main, []) if show == 'all' and path not in roots
                        and text.lower() in f'{path} {branch}'.lower())
@@ -740,7 +749,7 @@ def layout(repos, trees, finished, folded, sort='waiting', show='all', finished_
                 under += [('bare', path) for path in merged]
         if under or (show == 'all' and not text):
             name = os.path.basename(main).lower()
-            order = (0, name) if sort == 'name' else (0, items[0][0], name) if items else (1, name)
+            order = (0, name) if sort == 'name' else (0, items[0][0], name) if count else (1, name)
             blocks.append((order, [('repo', main, count)] + ([] if main in folded else under)))
     return rows + [row for _, block in sorted(blocks, key=lambda block: block[0]) for row in block]
 
@@ -2446,7 +2455,7 @@ class Window(Adw.ApplicationWindow):
     def every_chat(self):
         """All chats in the order of Projects, whatever is filtered or folded: [(session, its worktree)]."""
         return [(what, more[0]) for kind, what, *more in
-                layout(self.repos, {}, self.finished, set(), self.state.get('sort', 'waiting'), 'all',
+                layout(self.repos, self.trees, self.finished, set(), self.state.get('sort', 'waiting'), 'all',
                        self.state.get('finished-last', True)) if kind == 'chat']
 
     def next_waiting(self):
@@ -2822,22 +2831,26 @@ class Window(Adw.ApplicationWindow):
     def head_row(self, kind, what):
         """A row that isn't a chat: see layout()."""
         box = Gtk.Box(spacing=8)
-        row = Gtk.ListBoxRow(child=box, selectable=False, css_classes=['ccc-group'])
+        row = Gtk.ListBoxRow(child=box, selectable=False, css_classes=['ccc-group', f'ccc-{kind}'])
         row.face, row.root, row.more, row.arrow, row.merged = None, what, None, None, []
         name = {'needs': 'Needs you', 'merged': ''}.get(kind, os.path.basename(what) or what)
+        if kind == 'tree' and main_checkout(what) == what:
+            name = 'Main checkout'
+        if kind in ('tree', 'bare', 'merged'):
+            box.set_margin_start(16)
         if kind == 'bare':
             row.go = lambda: self.new_dialog(what)
-            box.set_margin_start(22)
+            box.append(Gtk.Image(icon_name='list-add-symbolic', css_classes=['ccc-sub']))
             row.set_tooltip_text(f'{what}\nNo chat here: click to start one')
         else:
-            row.go = lambda: self.fold(f'merged:{what}' if kind == 'merged' else what)
+            row.go = lambda: self.fold(fold_key(kind, what))
             row.arrow = Gtk.Image()
             box.append(row.arrow)
             row.set_tooltip_text(('' if kind in ('needs', 'merged') else what + '\n') + 'Click to fold / unfold')
         row.name = label(name, {'needs': 'ccc-amber', 'repo': '', 'tree': ''}.get(kind, 'ccc-sub'),
-                         'caption' if kind == 'merged' else 'body' if kind == 'bare' else 'caption-heading',
+                         {'merged': 'caption', 'bare': 'body', 'repo': 'title-4'}.get(kind, 'caption-heading'),
                          ellipsize=Pango.EllipsizeMode.END)
-        row.count, row.chip = label('', 'caption', 'ccc-sub', hexpand=True), label('')
+        row.count, row.chip = label('', 'caption', 'ccc-sub', hexpand=True, ellipsize=Pango.EllipsizeMode.END), label('')
         for w in (row.name, row.count, row.chip):
             box.append(w)
         if kind == 'repo':
@@ -2856,11 +2869,18 @@ class Window(Adw.ApplicationWindow):
             box.append(self.more_button(row))
         return row
 
+    def branch_of(self, root):
+        return _heads.get(root, '') if main_checkout(root) == root else self.branches.get(root, '')
+
     def head_face(self, kind, what, folded, more=None):
         """What can change on a head_row; more = its number of chats, or the merged worktrees."""
-        shut = f'merged:{what}' not in folded and not self.filter.get_text().strip() if kind == 'merged' else what in folded
+        shut = f'merged:{what}' not in folded and not self.filter.get_text().strip() if kind == 'merged' else fold_key(kind, what) in folded
+        branch = self.branch_of(what) if kind in ('tree', 'bare') else ''
+        under = f"{more} chat{'s' if more != 1 else ''}" if shut and kind in ('repo', 'tree') and more else str(more) if shut and kind == 'needs' else ''
+        if kind == 'tree' and not more:
+            under = 'in Needs you'
         return (shut, f"{len(more)} merged worktree{'s' if len(more) > 1 else ''}" if kind == 'merged' else '',
-                str(more) if shut and kind != 'merged' and more else '', pr_chip(self.prs.get(what)),
+                ' · '.join(filter(None, (branch if branch != os.path.basename(what) else '', under))), pr_chip(self.prs.get(what)),
                 more if kind == 'merged' else [])
 
     def fill_head(self, row, shut, name, count, chip, merged):
@@ -2907,10 +2927,10 @@ class Window(Adw.ApplicationWindow):
     def chat_face(self, root, under, s):
         """What can change on a chat's row; under: see layout()."""
         main, unread, pr = main_checkout(root), self.unread(s), self.prs.get(root)
-        branch = _heads.get(main, '') if root == main else self.branches.get(root, '')
-        # where a chat works, unless its name or the head over it says so
-        at = (os.path.basename(main) if under in ('needs', 'card') else branch if root == main else
-              os.path.basename(root) if under == 'repo' and os.path.basename(root) != name_of(s) else '')
+        branch = self.branch_of(root)
+        # where a chat works, unless the heads over it say so
+        at = (os.path.basename(main) + (f' › {os.path.basename(root)}' if root != main and under == 'needs' else '')
+              if under in ('needs', 'card') else '')
         files = _counts.get(root, (0, 0, None))[2]
         stage = stage_text(self.state.get('stages', {}).get(s['sessionId']))
         mates = f" · {len(s['team'])} teammate{'s' * (len(s['team']) != 1)}" if under == 'card' and s['team'] else ''
@@ -2918,10 +2938,10 @@ class Window(Adw.ApplicationWindow):
             name_of(s), where(s, unread), s['cwd'].replace(HOME, '~', 1), branch and f'Branch {branch}',
             pr and f'PR {pr_chip(pr)[0]}', files and f"{files} changed file{'s' if files > 1 else ''}", stage and f'Stage: {stage[1]}')))
         return (lamp_of(s, unread), name_of(s), age_text(s.get('statusUpdatedAt'), time.time()), where(s, unread, at) + mates,
-                ci_chip(pr), f'±{files}' if files else '', stage, under == 'tree', tip)
+                None if under == 'tree' else ci_chip(pr), f'±{files}' if files else '', stage, under == 'tree', tip)
 
     def fill_chat(self, row, lamp, name, age, status, ci, files, stage, inset, tip):
-        row.get_child().set_margin_start(22 if inset else 0)
+        row.get_child().set_margin_start(32 if inset else 0)
         row.tip.set_tooltip_text(tip)  # which turns it on
         row.tip.set_has_tooltip(not row.more.get_active())
         row.lamp.set_css_classes(['ccc-lamp', lamp])
@@ -3493,6 +3513,8 @@ class App(Adw.Application):
             .ccc-chip { padding: 2px 5px; min-height: 24px; min-width: 0; font-size: 0.86em; font-weight: normal; }
             row.ccc-chat { padding: 4px 6px 5px 10px; }
             row.ccc-group { padding: 0 6px 0 8px; min-height: 30px; }
+            row.ccc-group .title-4 { font-size: 1.05em; }
+            row.ccc-repo { margin-top: 10px; }
             row.ccc-waiting { background: alpha(#f5c211, 0.16); }
             row.ccc-waiting:selected { background: alpha(#f5c211, 0.26); }
             .ccc-amber { color: mix(#f5c211, @window_fg_color, 0.65); }

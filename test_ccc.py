@@ -108,30 +108,31 @@ def test_layout():
     # a repo's own chat, a worktree with one chat, one with two of which one waits, and one without
     repos = [('/r', [idle]), ('/r/one', [busy]), ('/r/two', [wait, chat(name='b')])]
     trees = {'/r': [('/r/one', 'one'), ('/r/two', 'x/two'), ('/r/none', '')]}
-    whole = ['needs needs 1', 'wait needs', 'repo r 3', 'busy repo', 'tree two 1', 'b tree', 'idle repo', 'bare none']
+    whole = ['needs needs 1', 'wait needs', 'repo r 3', 'tree one 1', 'busy tree', 'tree two 1', 'b tree', 'tree r 1', 'idle tree', 'bare none']
     assert rows(repos, trees) == whole
-    assert rows(repos, trees, sort='name') == ['needs needs 1', 'wait needs', 'repo r 3', 'busy repo', 'idle repo', 'tree two 1', 'b tree', 'bare none']
+    assert rows(repos, trees, sort='name') == ['needs needs 1', 'wait needs', 'repo r 3', 'tree r 1', 'idle tree', 'tree one 1', 'busy tree', 'tree two 1', 'b tree', 'bare none']
     assert rows(repos, trees, folded=['needs']) == [whole[0], *whole[2:]]
     assert rows(repos, trees, folded=['/r']) == whole[:3]
     assert rows(repos, trees, folded=['/r/two']) == [r for r in whole if r != 'b tree']
-    assert rows(repos, trees, folded=['/r/one', '/gone']) == whole              # one chat: nothing to fold; an old state file
+    assert rows(repos, trees, folded=['main:/r', '/gone']) == [r for r in whole if r != 'idle tree']  # the main checkout alone, not its repo
+    assert rows([('/r', [idle])]) == ['repo r 1', 'idle repo']                   # a plain folder has no worktrees
     # the filter chips leave out the worktrees without a chat
     assert rows(repos, trees, show='waiting') == ['needs needs 1', 'wait needs']
-    assert rows(repos, trees, show='busy') == ['repo r 1', 'busy repo']
-    assert rows(repos, trees, show='idle') == ['repo r 2', 'tree two 1', 'b tree', 'idle repo']
+    assert rows(repos, trees, show='busy') == ['repo r 1', 'tree one 1', 'busy tree']
+    assert rows(repos, trees, show='idle') == ['repo r 2', 'tree two 1', 'b tree', 'tree r 1', 'idle tree']
     # a search: chats by name, repo, folder; worktrees by folder and branch
-    assert rows(repos, trees, text='ONE') == ['repo r 1', 'busy repo', 'bare none']
+    assert rows(repos, trees, text='ONE') == ['repo r 1', 'tree one 1', 'busy tree', 'bare none']
     assert rows([('/r', [idle])], trees, text='x/two') == ['repo r 0', 'bare two']
     assert rows(repos, trees, text='zzz') == []
     # merged worktrees: only those without a chat, also when that chat waits or is filtered out; they start folded
     merged = {'/r': [('/r/one', ''), ('/r/m1', ''), ('/r/m2', '')]}
-    assert rows([('/r/one', [wait])], merged, ['/r/one', '/r/m1', '/r/m2']) == ['needs needs 1', 'wait needs', 'repo r 0', "merged r ['/r/m1', '/r/m2']"]
+    assert rows([('/r/one', [wait])], merged, ['/r/one', '/r/m1', '/r/m2']) == ['needs needs 1', 'wait needs', 'repo r 0', 'tree one 0', "merged r ['/r/m1', '/r/m2']"]
     assert rows([('/r/one', [idle])], merged, ['/r/one', '/r/m1'], ['merged:/r'])[-3:] == ['bare m2', "merged r ['/r/m1']", 'bare m1']
     assert rows([('/r/one', [idle])], merged, ['/r/one', '/r/m1'], text='m1') == ['repo r 0', "merged r ['/r/m1']", 'bare m1']
     # a finished worktree goes last, unless that is switched off
     two = [('/r/a', [chat(name='a')]), ('/r/b', [chat(name='b')])]
-    assert rows(two, finished=['/r/a']) == ['repo r 2', 'b repo', 'a repo']
-    assert rows(two, finished=['/r/a'], finished_last=False) == ['repo r 2', 'a repo', 'b repo']
+    assert rows(two, finished=['/r/a']) == ['repo r 2', 'tree b 1', 'b tree', 'tree a 1', 'a tree']
+    assert rows(two, finished=['/r/a'], finished_last=False) == ['repo r 2', 'tree a 1', 'a tree', 'tree b 1', 'b tree']
     # repos follow their first chat; a repo whose only chat waits keeps its head
     assert rows([('/a', [idle]), ('/b', [busy]), ('/c', [wait])]) == ['needs needs 1', 'wait needs', 'repo b 1', 'busy repo', 'repo a 1', 'idle repo', 'repo c 0']
     new, old = chat(name='new', startedAt=2, statusUpdatedAt=1), chat(name='old', startedAt=1, statusUpdatedAt=2)

@@ -28,9 +28,9 @@ Open CCC from the app grid, or run `ccc-app`.
 
 ## What it does
 
-- **Projects:** the chats that need you on top, then every other chat, grouped by repo. A worktree
-  with one chat is one row; one with several is a group you can fold. Worktrees without a chat are the dim
-  rows: click one to start a chat in it. Search, or filter with All / Needs you / Working / Idle; sort from
+- **Projects:** the chats that need you on top, then every other chat, under its repo and its
+  worktree (or the main checkout), with the branch. Click a repo or worktree to fold it. Every git worktree of the repo is
+  listed; the dim ones have no chat: click one to start a chat in it. Search, or filter with All / Needs you / Working / Idle; sort from
   the menu at the top of the pane.
 - **Rows:** a chat's name and how long ago its status changed, then its status, its PR's CI result (`CI ✓`,
   `CI ✗`, `merged`), the number of changed files (`±3`) and its stage. Hover for all of it, with the folder,
