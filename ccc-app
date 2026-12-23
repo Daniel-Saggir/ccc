@@ -2987,6 +2987,10 @@ class Window(Adw.ApplicationWindow):
         for w in (line, card.output, card.answers, card.foot):
             box.append(w)
         card.set_child(box)
+        keys = Gtk.ShortcutController()  # only Enter opens it: text typed too early would go on into that chat
+        for accel in ('space', 'KP_Space'):
+            keys.add_shortcut(shortcut(accel, lambda: None))
+        card.add_controller(keys)
         return card
 
     def fill_answers(self, card, asked):
