@@ -64,6 +64,7 @@ Open CCC from the app grid, or run `ccc-app`.
     except when it has commits that are neither pushed nor in its merged pull request.
 - **Changes:** the chat's changed files and their diffs, *Uncommitted* or for the *Whole branch* (since it left its
   pull request's base, else origin's default branch; CCC doesn't fetch).
+  In a monorepo they are grouped by service, the repo's top folders; click a service to fold it, for every chat.
 - **Notes:** click a line of a diff, or press Enter on it, and write what Claude should do there. *Send notes to
   Claude* types them all into the chat as one message. CCC doesn't type while the chat waits for an answer, shows a
   menu or is in `!` shell mode; if the chat holds text you haven't sent, the notes are added to it and you press

@@ -180,6 +180,14 @@ def test_ci_chip():
     assert ccc.ci_chip(pr('CLOSED', 'passing'))[0] == 'closed'
 
 
+def test_by_service():
+    def paths(*names):
+        return [(name, [f['path'] for f in files]) for name, files in ccc.by_service([{'path': p} for p in names])]
+    assert paths('doc-api/a.ts', 'README.md', 'doc-api/x/b.ts', 'api/c.ts', 'doc-api/new.ts') == [  # untracked files come last from git
+        ('api', ['api/c.ts']), ('doc-api', ['doc-api/a.ts', 'doc-api/x/b.ts', 'doc-api/new.ts']), ('', ['README.md'])]
+    assert paths() == []
+
+
 def test_notes():
     lines = ['@@ -10,4 +20,5 @@ def f():', ' a', '-old', '+new', '+x', ' b', '\\ No newline at end of file', '@@ -50 +61,2 @@', ' z', '+x']
     assert [ccc.line_number(lines, i) for i in (1, 2, 3, 4, 5, 8, 9)] == [20, 11, 21, 22, 23, 61, 62]  # a removed line: its old number

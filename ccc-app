@@ -196,6 +196,15 @@ def git_diff(cwd, commit='HEAD'):
     return files
 
 
+def by_service(files):
+    """[(service, its files)], by name: a changed file's service is its top folder, as in a monorepo. The files in the
+    repo's root come last, as ''. All in one folder = one group."""
+    groups = {}
+    for f in files:
+        groups.setdefault(f['path'].partition('/')[0] if '/' in f['path'] else '', []).append(f)
+    return sorted(groups.items(), key=lambda group: (not group[0], group[0]))
+
+
 def branch_base(root, pr):
     """Where a worktree's branch left its base, which is the PR's base or else origin's default branch:
     (commit, base), or (None, why there is none). Nothing is fetched."""
@@ -1794,6 +1803,7 @@ class Window(Adw.ApplicationWindow):
         self.viewer, self.open_files, self.busy, self.again = None, set(), False, False
         # the drawn files of Changes by path; what work() last found; the note being written, its text so far and its field
         self.files, self.changes, self.diff_of, self.diff_sig = {}, None, None, None
+        self.services = {}  # the service rows of Changes by name
         self.changed = None  # the chat the changes are of; just after a switch that isn't self.act yet
         self.editing, self.draft, self.entry = None, '', None
         self.misses = 0
@@ -3172,16 +3182,32 @@ class Window(Adw.ApplicationWindow):
         files, last = files[:MAX_FILES], None
         for path in self.files.keys() - {f['path'] for f in files}:
             self.diff_box.remove(self.files.pop(path))
-        for f in files:
-            row = self.files.get(f['path']) or self.file_row(f['path'])
+        groups = by_service(files)
+        grouped = len(groups) > 1  # one service needs no row of its own
+        for name in self.services.keys() - {name for name, _ in groups if grouped}:
+            self.diff_box.remove(self.services.pop(name))
+
+        def place(row):
+            nonlocal last
             if row.get_prev_sibling() is not last or not row.get_parent():
                 (self.diff_box.reorder_child_after if row.get_parent() else self.diff_box.insert_child_after)(row, last)
             last = row
-            mine = [n for n in notes if n['file'] == f['path']]
-            sig = sid, f, [(dict(n), n is self.editing) for n in mine]
-            if sig != row.sig:
-                row.sig, row.f, row.mine = sig, f, mine
-                self.fill_file(row)
+        for name, group in groups:
+            shut = grouped and name in self.state.get('shut_services', [])
+            if grouped:
+                head = self.services.get(name) or self.service_row(name)
+                place(head)
+                self.fill_service(head, group, shut, sum(n['file'] in {f['path'] for f in group} for n in notes))
+            for f in group:
+                row = self.files.get(f['path']) or self.file_row(f['path'])
+                place(row)
+                row.set_visible(not shut)
+                row.parts[2].set_label(os.path.dirname(f['path'].partition('/')[2] if grouped and name else f['path']))
+                mine = [n for n in notes if n['file'] == f['path']]
+                sig = sid, f, [(dict(n), n is self.editing) for n in mine]
+                if sig != row.sig:
+                    row.sig, row.f, row.mine = sig, f, mine
+                    self.fill_file(row)
         for w in (self.diff_text, self.lost_notes):
             if w.get_parent():
                 self.diff_box.remove(w)
@@ -3199,6 +3225,33 @@ class Window(Adw.ApplicationWindow):
         count = len(self.state.get('notes', {}).get(sid, []))
         self.send.set_visible(bool(count))
         self.send.set_label(f"Send {count} note{'s' if count > 1 else ''} to Claude")
+
+    def service_row(self, name):
+        """The row over a service's files in Changes; a click folds them. Folds are kept for all chats."""
+        head = Gtk.Box(spacing=8)
+        row = Gtk.Button(child=head, css_classes=['flat', 'ccc-service'])
+        row.parts = (Gtk.Image(), label(name or 'Repo root', 'heading', ellipsize=Pango.EllipsizeMode.MIDDLE),
+                     label('', 'ccc-sub', hexpand=True), label('', 'caption', 'ccc-blue'), label('', 'success'), label('', 'error'))
+        for w in row.parts:
+            head.append(w)
+
+        def fold(*_):
+            self.state['shut_services'] = sorted(set(self.state.get('shut_services', [])) ^ {name})
+            self.write_state()
+            self.diff_sig = None
+            self.draw_diff()
+        row.connect('clicked', fold)
+        self.services[name] = row
+        return row
+
+    def fill_service(self, row, files, shut, notes):
+        arrow, _, count, noted, adds, dels = row.parts
+        arrow.set_from_icon_name('pan-end-symbolic' if shut else 'pan-down-symbolic')
+        count.set_label(str(len(files)))
+        noted.set_visible(bool(notes) and shut)
+        noted.set_label(f"{notes} note{'s' if notes > 1 else ''}")
+        adds.set_label(f"+{sum(f['adds'] for f in files)}")
+        dels.set_label(f"−{sum(f['dels'] for f in files)}")
 
     def file_row(self, path):
         head = Gtk.Box(spacing=8, tooltip_text=f'{path}\nClick a line of its diff to write a note for Claude')
@@ -3468,6 +3521,7 @@ class App(Adw.Application):
             .ccc-section:hover { background: alpha(currentColor, 0.07); }
             .ccc-diff, .ccc-diff text { background: #1d1d20; color: #dededf; }  /* dark in both themes, like the terminals */
             .ccc-file title { min-height: 30px; }
+            .ccc-service { min-height: 28px; padding: 2px 6px; margin-top: 6px; }
             .ccc-note { background: #99c1f1; color: #10233a; border-radius: 7px; }
             .ccc-note button { color: inherit; font-weight: normal; padding: 4px 8px; min-height: 22px; min-width: 0; }
             .ccc-noting entry, .ccc-noting button { color: #f6f5f4; background: #36363a; }
