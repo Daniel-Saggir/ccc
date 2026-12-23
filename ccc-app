@@ -266,6 +266,19 @@ def last_output(screen, count):
     return '\n'.join([line for line in lines if line.strip(' ─━═╌')][-count:])
 
 
+def read_outputs(chats):
+    """{pid: last_output} of the chats with a tmux pane, read by one tmux call. A pane that is gone ends the call: the
+    chats after it are missing."""
+    mark, args = uuid.uuid4().hex, []
+    for s in chats:
+        target = s['pane'] or (s['slot'] and f"={s['slot']}:")  # as in cannot_type()
+        if target:
+            args += ['display-message', '-p', f"{mark} {s['pid']}", ';', 'capture-pane', '-p', '-J', '-t', target, ';']
+    parts = (part.partition('\n') for part in tmux(*args[:-1]).split(f'{mark} ')[1:]) if args else ()
+    count = {s['pid']: 8 if s.get('status') == 'waiting' else 4 for s in chats}
+    return {int(pid): last_output(screen, count[int(pid)]) for pid, _, screen in parts}
+
+
 DIM = re.compile(r'\x1b\[(?:\d+;)*2m.*?(?=\x1b\[(?:0|22)?m|$)')
 
 
@@ -1848,7 +1861,9 @@ class Window(Adw.ApplicationWindow):
             self.columns.append(column)
         self.views = Gtk.Stack()
         self.views.add_named(self.outer, 'chat')
-        self.views.add_named(scrolled(self.columns), 'board')
+        board = scrolled(self.columns)
+        board.set_overlay_scrolling(False)  # an overlay scrollbar fades for seconds, frame by frame, after every change on a card
+        self.views.add_named(board, 'board')
 
         self.toasts = Adw.ToastOverlay(child=self.views)
         view = Adw.ToolbarView(content=self.toasts)
@@ -2462,11 +2477,7 @@ class Window(Adw.ApplicationWindow):
         if act and shown:
             commit, base = branch_base(act['cwd'], prs.get(repo_root(act['cwd'])))
             changes = git_diff(act['cwd'], commit if whole and commit else 'HEAD'), commit, base
-        outputs = {}
-        for s in (s for _, ss in repos for s in ss) if board else ():
-            target = s['pane'] or (s['slot'] and f"={s['slot']}:")  # as in cannot_type()
-            if target:
-                outputs[s['pid']] = last_output(tmux('capture-pane', '-p', '-J', '-t', target), 8 if s.get('status') == 'waiting' else 4)
+        outputs = read_outputs([s for _, ss in repos for s in ss]) if board else {}
         GLib.idle_add(self.apply, slot, repos, act, changes, view, trees, branches, prs, outputs)
 
     def apply(self, slot, repos, act, changes, view, trees, branches, prs, outputs):
@@ -2485,7 +2496,7 @@ class Window(Adw.ApplicationWindow):
             self.act = act
             self.draw_title()
             if self.on_board():
-                self.outputs = outputs or self.outputs
+                self.outputs.update(outputs)
                 self.draw_board()
             else:
                 self.changes = changes
@@ -2762,8 +2773,10 @@ class Window(Adw.ApplicationWindow):
                 card.face = face
                 self.fill_chat(card, *face)
             card.open.set_visible(group == 'waiting')
-            card.output.set_label(self.outputs.get(s['pid'], ''))
-            card.output.set_visible(bool(card.output.get_label()))
+            output = self.outputs.get(s['pid'], '')
+            if output != card.output.get_label():
+                card.output.set_label(output)
+            card.output.set_visible(bool(output))
             if card.get_parent() is not self.lists[group] and not (held and card.get_parent()):
                 focused = card.get_state_flags() & Gtk.StateFlags.FOCUS_WITHIN
                 if card.get_parent():
@@ -3193,6 +3206,7 @@ class App(Adw.Application):
             .ccc-board row.ccc-chat:not(.ccc-waiting) { background: alpha(currentColor, 0.08); }
             .ccc-board row.ccc-chat:not(.ccc-waiting):hover { background: alpha(currentColor, 0.12); }
             .ccc-board row.ccc-waiting:hover { background: alpha(#f5c211, 0.22); }
+            .ccc-board .success { color: mix(@success_color, @window_fg_color, 0.2); }  /* the cards are darker than the rows */
             .ccc-output { background: #1d1d20; color: #dededf; border-radius: 8px; padding: 8px 12px; }
             .ccc-open-chat { min-height: 24px; }
             .ccc-section { border-radius: 0; border-top: 1px solid alpha(currentColor, 0.12); padding: 0 14px 0 10px; min-height: 40px; }
