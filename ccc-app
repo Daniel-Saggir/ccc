@@ -2041,6 +2041,8 @@ class Window(Adw.ApplicationWindow):
         self.draw_projects()
 
     def fold(self, key):
+        if key.startswith('merged:') and self.filter.get_text().strip():
+            return  # a search lists them all
         self.state['collapsed'] = sorted(set(self.state.get('collapsed', [])) ^ {key})
         self.draw_projects()
 
@@ -2117,7 +2119,7 @@ class Window(Adw.ApplicationWindow):
 
     def head_face(self, kind, what, folded, more=None):
         """What can change on a head_row; more = its number of chats, or the merged worktrees."""
-        shut = f'merged:{what}' not in folded if kind == 'merged' else what in folded
+        shut = f'merged:{what}' not in folded and not self.filter.get_text().strip() if kind == 'merged' else what in folded
         return (shut, f"{len(more)} merged worktree{'s' if len(more) > 1 else ''}" if kind == 'merged' else '',
                 str(more) if shut and kind != 'merged' and more else '', pr_chip(self.prs.get(what)),
                 more if kind == 'merged' else [])
@@ -2180,7 +2182,8 @@ class Window(Adw.ApplicationWindow):
 
     def fill_chat(self, row, lamp, name, age, status, ci, files, stage, inset, tip):
         row.get_child().set_margin_start(22 if inset else 0)
-        row.set_tooltip_text(tip)
+        row.set_tooltip_text(tip)  # which turns it on
+        row.set_has_tooltip(not row.more.get_active())
         row.lamp.set_css_classes(['ccc-lamp', lamp])
         (row.add_css_class if lamp == 'waiting' else row.remove_css_class)('ccc-waiting')
         row.name.set_label(name)
@@ -2207,7 +2210,8 @@ class Window(Adw.ApplicationWindow):
 
         def toggled(button, _):
             (row.add_css_class if button.get_active() else row.remove_css_class)('ccc-open')
-            row.set_has_tooltip(not button.get_active())  # it would cover the menu
+            row.set_has_tooltip(not button.get_active())  # they would cover the menu
+            button.set_has_tooltip(not button.get_active())
         row.more.connect('notify::active', toggled)
         right = Gtk.GestureClick(button=3)
         right.connect('pressed', lambda *_: row.more.popup())
@@ -2409,6 +2413,8 @@ class App(Adw.Application):
             .ccc-menu .ccc-stages { padding: 5px 10px 7px 10px; }
             .ccc-menu .ccc-stages button { padding: 2px 8px; min-width: 0; }
             .ccc-sub { opacity: 0.8; }
+            row.ccc-chat .success, row.ccc-group .success { color: mix(@success_color, @window_fg_color, 0.35); }  /* 4.5:1 on every row */
+            row.ccc-chat .error, row.ccc-group .error { color: mix(@error_color, @window_fg_color, 0.35); }
             /* a chat's status; never the theme accent, which can be orange */
             .ccc-lamp { min-width: 12px; min-height: 12px; border-radius: 99px; }
             .ccc-lamp.waiting { background: mix(#f5c211, @window_fg_color, 0.3); }
