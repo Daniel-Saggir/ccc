@@ -259,10 +259,12 @@ DIM = re.compile(r'\x1b\[(?:0;)?2m.*?(?=\x1b\[(?:0|22)?m|$)')  # not 38;5;2m, a 
 
 
 def input_box(screen):
-    """The lines in a chat's input box, from `tmux capture-pane -e`, without the grey suggestion. [] = no box found."""
+    """The lines in a chat's input box, from `tmux capture-pane -e`, without the grey suggestion. [] = no box there: a
+    question or a menu is open, whose own ❯ is further in."""
     lines = [re.sub(r'\x1b\[[\d;:]*m', '', DIM.sub('', line)).replace('\xa0', ' ').rstrip() for line in screen.splitlines()]
     rules = [i for i, line in enumerate(lines) if line.startswith('─')]
-    return lines[rules[-2] + 1:rules[-1]] if len(rules) > 1 else []
+    box = lines[rules[-2] + 1:rules[-1]] if len(rules) > 1 else []
+    return box if box and box[0].startswith(('❯', '!')) else []
 
 
 def has_draft(screen):
@@ -297,7 +299,10 @@ def say(s, text, draft_ok=True):
     if error:
         return error, False
     screen = tmux('capture-pane', '-p', '-e', '-t', pane)
-    if ''.join(input_box(screen)).startswith('!'):
+    box = input_box(screen)
+    if not box:
+        return 'a question or menu is open there', False
+    if box[0].startswith('!'):
         return 'its input box is in shell mode (!), which would run the text', False
     draft = has_draft(screen)
     if draft and not draft_ok:
@@ -314,6 +319,8 @@ def say(s, text, draft_ok=True):
         return None, True
     time.sleep(0.5)  # an Enter right behind a paste can count as part of it
     now, error = cannot_type(s)
+    if not error and not input_box(tmux('capture-pane', '-p', '-e', '-t', pane)):
+        error = 'a question or menu is open there'
     if error or now != pane:
         return f'the text is in the chat, but Enter wasn’t pressed: {error or "its terminal changed"}', False
     r = subprocess.run(['tmux', 'send-keys', '-t', pane, 'Enter'], capture_output=True, text=True)
