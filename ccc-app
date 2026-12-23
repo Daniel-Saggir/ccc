@@ -1389,7 +1389,7 @@ class Page(Gtk.Paned):
         self.chat = terminal(['tmux', 'attach-session', '-t', '=' + slot], cwd, lambda *_: win.page_gone(self))
         newline = Gtk.ShortcutController(propagation_phase=Gtk.PropagationPhase.CAPTURE)
         for accel in ('<Shift>Return', '<Alt>Return', '<Shift>KP_Enter', '<Alt>KP_Enter'):
-            newline.add_shortcut(shortcut(accel, lambda: self.chat.feed_child(b'\x1b[13;2u')))  # what Ghostty sends for Shift+Enter
+            newline.add_shortcut(shortcut(accel, lambda: self.chat.feed_child(b'\x1b\r')))  # a new line; tmux turns the real Shift+Enter into Enter
         self.chat.add_controller(newline)
         self.set_start_child(self.chat)
 
