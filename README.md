@@ -44,7 +44,7 @@ Open CCC from the app grid, or run `ccc-app`.
 - **Go to… (Alt+K):** type part of a chat's name, its repo or an action, then Enter.
 - **N need you**, in the header, or Alt+W: the next chat that waits for you. The chip next to the chat's name
   opens its pull request.
-- **Board (Alt+0):** every chat as a card, in the columns Needs you, Working and Idle, with the last lines of its
+- **Board (Alt+0):** every chat as a card, on the tabs Your turn, Working and Idle, with the last lines of its
   output. Click a card (or press Enter on it) to open the chat; ⋮ works as in Projects. The keys for the open chat
   do nothing while the board covers it. A waiting chat that asks one question with a few answers can be answered
   on its card. For any other question, and for answers that allow more than this once, open the chat.
@@ -79,10 +79,10 @@ Open CCC from the app grid, or run `ccc-app`.
 ### Board
 
 *Your turn* (chats that wait for an answer, then chats that finished and you haven't opened since), *Working* and *Idle*.
-*Your turn* is only there when it has a chat. Simple questions can be answered on the card.
+The board opens on *Your turn* when it has a chat. Simple questions can be answered on the card.
 A card shows the chat's name, its repo, worktree and branch, and the end of Claude's last reply.
 
-![The board: three columns of chats, with answer buttons on the ones that wait](images/board.png)
+![The board: a tab for each status, its chats as cards with answer buttons on the ones that wait](images/board.png)
 
 ### New chat
 
