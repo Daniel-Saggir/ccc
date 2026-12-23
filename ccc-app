@@ -2898,8 +2898,8 @@ class Window(Adw.ApplicationWindow):
 
     def fill_chat(self, row, lamp, name, age, status, ci, files, stage, inset, tip):
         row.get_child().set_margin_start(22 if inset else 0)
-        row.set_tooltip_text(tip)  # which turns it on
-        row.set_has_tooltip(not row.more.get_active())
+        row.tip.set_tooltip_text(tip)  # which turns it on
+        row.tip.set_has_tooltip(not row.more.get_active())
         row.lamp.set_css_classes(['ccc-lamp', lamp])
         (row.add_css_class if lamp == 'waiting' else row.remove_css_class)('ccc-waiting')
         row.name.set_label(name)
@@ -2990,6 +2990,7 @@ class Window(Adw.ApplicationWindow):
         card.go = lambda: self.go_chat(card.session)
         line, box = card.get_child(), Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         card.set_child(None)
+        card.tip = line  # on the whole card it would cover the answers
         card.asked, card.answers = None, Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, visible=False)
         card.output = label('', 'monospace', 'ccc-output', wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, lines=3,
                             ellipsize=Pango.EllipsizeMode.END)
@@ -3045,13 +3046,14 @@ class Window(Adw.ApplicationWindow):
 
     def more_button(self, row):
         """The ⋮ of a row, shown while the pointer or the focus is on the row; a right-click opens its menu too."""
+        row.tip = row  # what has the tooltip
         row.more = Gtk.MenuButton(icon_name='view-more-symbolic', tooltip_text='Actions', css_classes=['flat', 'ccc-more'],
                                   halign=Gtk.Align.END, valign=Gtk.Align.CENTER)
         row.more.set_create_popup_func(lambda button: button.set_popover(self.row_menu(row)))
 
         def toggled(button, _):
             (row.add_css_class if button.get_active() else row.remove_css_class)('ccc-open')
-            row.set_has_tooltip(not button.get_active())  # they would cover the menu
+            row.tip.set_has_tooltip(not button.get_active())  # they would cover the menu
             button.set_has_tooltip(not button.get_active())
         row.more.connect('notify::active', toggled)
         right = Gtk.GestureClick(button=3)
