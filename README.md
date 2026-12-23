@@ -28,9 +28,9 @@ Open CCC from the app grid, or run `ccc-app`.
 
 ## What it does
 
-- **Projects:** the chats that need you on top, then every other chat, grouped by repo. A worktree
-  with one chat is one row; one with several is a group you can fold. Worktrees without a chat are the dim
-  rows: click one to start a chat in it. Search, or filter with All / Needs you / Working / Idle; sort from
+- **Projects:** the chats that need you on top, then every other chat, under its repo and its
+  worktree (or the main checkout), with the branch. Click a repo or worktree to fold it. Every git worktree of the repo is
+  listed; the dim ones have no chat: click one to start a chat in it. Search, or filter with All / Needs you / Working / Idle; sort from
   the menu at the top of the pane.
 - **Rows:** a chat's name and how long ago its status changed, then its status, its PR's CI result (`CI ✓`,
   `CI ✗`, `merged`), the number of changed files (`±3`) and its stage. Hover for all of it, with the folder,
@@ -64,6 +64,8 @@ Open CCC from the app grid, or run `ccc-app`.
     except when it has commits that are neither pushed nor in its merged pull request.
 - **Changes:** the chat's changed files and their diffs, *Uncommitted* or for the *Whole branch* (since it left its
   pull request's base, else origin's default branch; CCC doesn't fetch).
+  In a monorepo they are grouped by service, the repo's top folders; click a service to fold it, for every chat.
+  Code has the colors of VS Code's dark theme.
 - **Notes:** click a line of a diff, or press Enter on it, and write what Claude should do there. *Send notes to
   Claude* types them all into the chat as one message. CCC doesn't type while the chat waits for an answer, shows a
   menu or is in `!` shell mode; if the chat holds text you haven't sent, the notes are added to it and you press
@@ -77,7 +79,9 @@ Open CCC from the app grid, or run `ccc-app`.
 
 ### Board
 
-What waits for you, what is working and what is idle. Simple questions can be answered on the card.
+*Your turn* (chats that wait for an answer, then chats that finished and you haven't opened since), *Working* and *Idle*.
+*Your turn* is only there when it has a chat. Simple questions can be answered on the card.
+A card shows the chat's repo, worktree and branch, and the end of Claude's last reply.
 
 ![The board: three columns of chats, with answer buttons on the ones that wait](images/board.png)
 

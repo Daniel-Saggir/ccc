@@ -20,6 +20,10 @@ import gi
 gi.require_version('Gtk', '4.0')
 gi.require_version('Adw', '1')
 gi.require_version('Vte', '3.91')
+try:
+    import pygments.lexers
+except ImportError:
+    pygments = None  # the diffs are shown without code colors
 from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango, Vte  # noqa: E402
 
 HOME = os.path.expanduser('~')
@@ -196,6 +200,15 @@ def git_diff(cwd, commit='HEAD'):
     return files
 
 
+def by_service(files):
+    """[(service, its files)], by name: a changed file's service is its top folder, as in a monorepo. The files in the
+    repo's root come last, as ''. All in one folder = one group."""
+    groups = {}
+    for f in files:
+        groups.setdefault(f['path'].partition('/')[0] if '/' in f['path'] else '', []).append(f)
+    return sorted(groups.items(), key=lambda group: (not group[0], group[0]))
+
+
 def branch_base(root, pr):
     """Where a worktree's branch left its base, which is the PR's base or else origin's default branch:
     (commit, base), or (None, why there is none). Nothing is fetched."""
@@ -267,17 +280,47 @@ def prompt_lines(screen):
     return lines[top + 1:-1] if top is not None and lines[-1].startswith('─') and not lines[top].strip(lines[top][0]) else []
 
 
+# what Claude Code adds around a reply: how long it took, notes on the right, its banner, files it loaded
+NOISE = re.compile(r'\S \S+ for (\d+[hms] ?)+( · .*)?$|\s{16,}\S|.*[▛▜▝▘]|\s*⎿')
+
+
+def reply(lines):
+    """The end of the last thing said in a chat, from the lines above its input box: the terminal's line breaks are
+    taken out, so it flows on a card."""
+    paragraphs, note = [], ''
+    for line in lines:
+        text = line.strip()
+        # a notice of Claude Code or what a tool printed, with its next lines
+        note = ' ' if text.startswith('∷') else ' ' * 4 if text.startswith('⎿') else note if note and line.startswith(note) else ''
+        if note or NOISE.match(line) or not text.strip('─━═╌▔'):
+            paragraphs.append('')
+        elif not paragraphs or not paragraphs[-1] or re.match(r'[●❯│├└┌✻✽✶✢·*•-] |[│├└┌]|\d+[.)] ', text):
+            paragraphs.append(text)
+        else:
+            paragraphs[-1] += ' ' + text
+    said = [p for p in paragraphs if p]
+    start = max((i for i, p in enumerate(said) if p[0] in '●❯'), default=0)
+    out = []
+    for p in reversed(said[start:]):
+        if out and len(p) + sum(map(len, out)) > 320:
+            break
+        out.insert(0, p.removeprefix('● ').replace('❯ ', 'You: ', 1) if p[0] in '●❯' else p)
+    return '\n'.join(out)
+
+
 def last_output(screen, waiting):
-    """The last lines of a chat's screen (`tmux capture-pane -p`) that say something: of a waiting chat, what it asks,
-    else what is above its input box. No rules, tips, key hints and empty lines."""
+    """What a chat's screen (`tmux capture-pane -p`) says last: of a waiting chat, the lines of its question without
+    rules, tips and key hints; else the reply above its input box."""
     asked = prompt_lines(screen) if waiting else []
     lines = asked or [line.replace('\xa0', ' ').rstrip() for line in screen.splitlines()]
     rules = [i for i, line in enumerate(lines) if line.startswith('─')]
     if not asked and len(rules) > 1 and lines[rules[-2] + 1].startswith(('❯', '!')):
         lines = lines[:rules[-2]]
+    if not waiting:
+        return reply(lines)
     lines = [line for line in lines if line.strip(' ─━═╌▔') and not line.startswith('───') and not line.strip().startswith('⎿  Tip:')
              and not line.endswith('esc to cancel')]
-    return textwrap.dedent('\n'.join(lines[-12 if waiting else -4:]))
+    return textwrap.dedent('\n'.join(lines[-12:]))
 
 
 OPTION = re.compile(r'( *(?:❯ )? *)(\d+)\. (.+)')
@@ -689,15 +732,21 @@ def chip_counts(repos, text=''):
     return {'all': len(groups), **{group: groups.count(group) for group in RANK}}
 
 
+def fold_key(kind, what):
+    """What a head is remembered by when it is folded: its folder, which a repo shares with its main checkout."""
+    return f'merged:{what}' if kind == 'merged' else f'main:{what}' if kind == 'tree' and main_checkout(what) == what else what
+
+
 def layout(repos, trees, finished, folded, sort='waiting', show='all', finished_last=True, text=''):
     """The rows of the Projects list, top to bottom:
     ('needs', 'needs', chats)  the head of the waiting chats of all repos, which are listed only there
     ('repo', main, chats)      a repo's head, over its chats, worktrees and merged worktrees
-    ('tree', root, chats)      the head of a worktree with two or more chats
+    ('tree', root, chats)      the head of a worktree with chats, or of the main checkout; chats that wait aren't counted
     ('chat', s, root, under)   under = the kind of head it is listed under
     ('bare', root)             a worktree without a chat
     ('merged', main, roots)    the merged worktrees without a chat, which start folded
-    folded = the heads to fold, by the second field; 'merged:' + main unfolds that one."""
+    folded = the heads to fold, by fold_key(); 'merged:' + main unfolds that one. A repo that isn't in trees (a plain
+    folder) has its chats right under its head."""
     def key(s):
         return {'waiting': (RANK[group_of(s)], name_of(s).lower()), 'name': name_of(s).lower(),
                 'recent': -(s.get('statusUpdatedAt') or 0), 'newest': -(s.get('startedAt') or 0)}[sort]
@@ -715,11 +764,14 @@ def layout(repos, trees, finished, folded, sort='waiting', show='all', finished_
         for root, (total, ss) in roots.items():
             count += len(ss)
             last = finished_last and root in finished
-            if ss and root != main and total > 1:
-                items.append(((last, os.path.basename(root).lower() if sort == 'name' else key(ss[0])), [('tree', root, len(ss))] +
-                              ([] if root in folded else [('chat', s, root, 'tree') for s in ss])))
+            if root != main or main in trees:
+                if ss or (total and show == 'all' and not text):  # all its chats wait: it is still listed
+                    name = '' if root == main else os.path.basename(root).lower()
+                    order = (last, not ss, name if sort == 'name' or not ss else key(ss[0]))
+                    items.append((order, [('tree', root, len(ss))] +
+                                  ([] if fold_key('tree', root) in folded else [('chat', s, root, 'tree') for s in ss])))
             else:
-                items += [((last, key(s)), [('chat', s, root, 'repo')]) for s in ss]
+                items += [((last, False, key(s)), [('chat', s, root, 'repo')]) for s in ss]
         items.sort(key=lambda item: item[0])
         empty = sorted(path for path, branch in trees.get(main, []) if show == 'all' and path not in roots
                        and text.lower() in f'{path} {branch}'.lower())
@@ -731,7 +783,7 @@ def layout(repos, trees, finished, folded, sort='waiting', show='all', finished_
                 under += [('bare', path) for path in merged]
         if under or (show == 'all' and not text):
             name = os.path.basename(main).lower()
-            order = (0, name) if sort == 'name' else (0, items[0][0], name) if items else (1, name)
+            order = (0, name) if sort == 'name' else (0, items[0][0], name) if count else (1, name)
             blocks.append((order, [('repo', main, count)] + ([] if main in folded else under)))
     return rows + [row for _, block in sorted(blocks, key=lambda block: block[0]) for row in block]
 
@@ -1058,17 +1110,72 @@ def scrolled(child):
     return Gtk.ScrolledWindow(child=child, vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
 
 
+# VS Code's Dark+ colors, by pygments token
+CODE = {'Comment': '#6a9955', 'Keyword': '#c586c0', 'Keyword.Declaration': '#569cd6', 'Keyword.Constant': '#569cd6',
+        'Keyword.Type': '#4ec9b0', 'Literal.String': '#ce9178', 'Literal.String.Regex': '#d16969', 'Literal.Number': '#b5cea8',
+        'Literal.Date': '#ce9178', 'Name': '#9cdcfe', 'Name.Function': '#dcdcaa', 'Name.Class': '#4ec9b0', 'Name.Decorator': '#dcdcaa',
+        'Name.Tag': '#569cd6', 'Name.Constant': '#4fc1ff'}
+BLUE = {'def', 'class', 'function', 'const', 'let', 'var', 'new', 'typeof', 'interface', 'type', 'enum', 'this', 'async', 'lambda',
+        'extends', 'implements', 'public', 'private', 'protected', 'static', 'readonly', 'true', 'false', 'null', 'undefined'}
+
+
+def code_colors(path, lines):
+    """[(index of a diff line, from, to, color)] for the code in a file's diff. The old and the new side of each hunk are
+    read on their own, so a comment or string over several lines is right in both."""
+    path = re.sub(r'x$', '', path) if path.endswith(('.tsx', '.jsx')) else path
+    try:
+        lexer = pygments.lexers.get_lexer_for_filename(os.path.basename(path))
+    except (AttributeError, ValueError):  # no pygments, or a kind of file it doesn't know (its ClassNotFound)
+        return []
+    found, hunks = [], []
+    for i, line in enumerate(lines):
+        if line.startswith('@@'):
+            hunks.append([])
+        elif hunks and line[:1] in ('+', '-', ' ') and len(line) <= 1000:
+            hunks[-1].append((i, line))
+    for hunk in hunks:
+        for side in '+-':
+            shown = [(i, line[1:]) for i, line in hunk if line[0] in (side, ' ')]
+            mine = {i for i, line in hunk if line[0] == side or side == '+'}  # a line both sides have is colored once
+            text, row, start = '\n'.join(line for _, line in shown), 0, 0
+            for at, kind, value in lexer.get_tokens_unprocessed(text):
+                name, color = str(kind).removeprefix('Token.'), None
+                if name.startswith('Name') and value[:1] != '"':
+                    if value in BLUE:
+                        name = 'Keyword.Declaration'
+                    elif name in ('Name', 'Name.Other') and text[at + len(value):at + len(value) + 1] == '(':
+                        name = 'Name.Function'
+                    elif name in ('Name', 'Name.Other') and value[:1].isupper():
+                        name = 'Name.Class'
+                elif name.startswith('Name'):
+                    name = 'Name'  # a key in JSON
+                elif name.startswith('Keyword') and value in BLUE:
+                    name = 'Keyword.Declaration'
+                while name and not color:
+                    color, name = CODE.get(name), name.rpartition('.')[0]
+                for part in value.split('\n') if color else ():
+                    while row < len(shown) - 1 and at > start + len(shown[row][1]):
+                        start, row = start + len(shown[row][1]) + 1, row + 1
+                    if part.strip() and shown[row][0] in mine:
+                        found.append((shown[row][0], at - start + 1, at - start + 1 + len(part), color))  # + 1: the diff's own + or -
+                    at += len(part) + 1
+    return found
+
+
 def diff_view(f, cards, pick):
     """A file's diff. cards: {index of a line: [widgets to show under it]}, None = under the last one.
     pick(index) runs on a click on a line, or Enter on it."""
     buf = Gtk.TextBuffer()
-    for tag, color, back in (('add', '#8ff0a4', '#1f3a29'), ('del', '#ffa39b', '#452726'), ('hunk', '#99c1f1', None)):
-        buf.create_tag(tag, foreground=color, paragraph_background=back)
-    buf.create_tag('here', paragraph_background='#48484e')
+    for tag, back in (('add', '#373d29'), ('del', '#4b1818')):  # VS Code's, on its #1e1e1e
+        buf.create_tag(tag, paragraph_background=back)
+    for tag, color in (('hunk', '#99c1f1'), ('add sign', '#8ff0a4'), ('del sign', '#ffa39b'), *((color, color) for color in set(CODE.values()))):
+        buf.create_tag(tag, foreground=color)
+    buf.create_tag('here', paragraph_background='#3a3d41')
     view = Gtk.TextView(buffer=buf, editable=False, accepts_tab=False, css_classes=['ccc-diff'],
                         left_margin=8, right_margin=8, top_margin=4, bottom_margin=12)
     view.set_cursor_from_name('pointer')
     view.at = []  # the diff line each line of the text shows, None for a card
+    starts = {}  # where each diff line starts in the text
 
     def put(at, line, tag=None):
         if view.at:
@@ -1084,9 +1191,14 @@ def diff_view(f, cards, pick):
             put(None, '')
             view.add_child_at_anchor(card, buf.create_child_anchor(buf.get_end_iter()))
     for i, line in enumerate(f['lines']):
-        put(i, line if len(line) <= 1000 else line[:1000] + ' … (cut)',
-            {'+': 'add', '-': 'del', '@': 'hunk'}.get(line[:1]))
+        starts[i] = buf.get_char_count() + bool(view.at)
+        tag = {'+': 'add', '-': 'del', '@': 'hunk'}.get(line[:1])
+        put(i, line if len(line) <= 1000 else line[:1000] + ' … (cut)', tag)
+        if tag in ('add', 'del'):
+            buf.apply_tag_by_name(f'{tag} sign', buf.get_iter_at_offset(starts[i]), buf.get_iter_at_offset(starts[i] + 1))
         attach(i)
+    for i, a, b, color in code_colors(f['path'], f['lines']):
+        buf.apply_tag_by_name(color, buf.get_iter_at_offset(starts[i] + a), buf.get_iter_at_offset(starts[i] + b))
     if not f['lines']:
         put(None, '(no text to show: empty, binary or only renamed)')
     if f['more']:
@@ -1794,6 +1906,7 @@ class Window(Adw.ApplicationWindow):
         self.viewer, self.open_files, self.busy, self.again = None, set(), False, False
         # the drawn files of Changes by path; what work() last found; the note being written, its text so far and its field
         self.files, self.changes, self.diff_of, self.diff_sig = {}, None, None, None
+        self.services = {}  # the service rows of Changes by name
         self.changed = None  # the chat the changes are of; just after a switch that isn't self.act yet
         self.editing, self.draft, self.entry = None, '', None
         self.misses = 0
@@ -1903,7 +2016,7 @@ class Window(Adw.ApplicationWindow):
                                       tooltip_text='Go to the next chat that needs you  (Alt+W)')
         self.btn_waiting.connect('clicked', lambda *_: self.next_waiting())
         header.pack_end(self.btn_waiting)
-        self.columns = Gtk.Box(spacing=20, homogeneous=True, margin_start=20, margin_end=20, margin_top=16, margin_bottom=16)
+        self.columns = Gtk.Box(spacing=14, homogeneous=True, margin_start=16, margin_end=16, margin_top=16, margin_bottom=16)
         # in a narrow window Go to… goes first and the board's columns stack, then the PR (a row's ⋮ opens it too), "need you"
         # and the Chat | Board switch go; Go to… and the board are in the menu too
         for width, hidden in ((900, [go]), (820, [go, slot, self.need_words, switch])):
@@ -2015,10 +2128,10 @@ class Window(Adw.ApplicationWindow):
         # the board: a list of cards for each status
         self.cards, self.card_order, self.outputs, self.lists, self.heads = {}, None, {}, {}, {}
         self.asking, self.asking_since = [], 0.0  # what the waiting cards show, and since when
-        for group, colour, empty in (('waiting', 'ccc-amber', 'No chat needs you'), ('busy', 'ccc-blue', 'No chat is working'),
+        for group, colour, empty in (('waiting', 'ccc-amber', ''), ('busy', 'ccc-blue', 'No chat is working'),
                                     ('idle', '', 'No chat is idle')):
-            column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-            self.heads[group] = label('', 'heading', colour, margin_start=4)
+            column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, css_classes=['ccc-lane'])
+            self.heads[group] = label('', 'title-4', colour, margin_start=6)
             cards = self.lists[group] = Gtk.ListBox(css_classes=['ccc-board'], selection_mode=Gtk.SelectionMode.NONE)
             cards.set_placeholder(label(empty, 'ccc-sub', margin_start=4))
             cards.set_sort_func(lambda a, b: a.pos - b.pos)
@@ -2436,7 +2549,7 @@ class Window(Adw.ApplicationWindow):
     def every_chat(self):
         """All chats in the order of Projects, whatever is filtered or folded: [(session, its worktree)]."""
         return [(what, more[0]) for kind, what, *more in
-                layout(self.repos, {}, self.finished, set(), self.state.get('sort', 'waiting'), 'all',
+                layout(self.repos, self.trees, self.finished, set(), self.state.get('sort', 'waiting'), 'all',
                        self.state.get('finished-last', True)) if kind == 'chat']
 
     def next_waiting(self):
@@ -2812,22 +2925,26 @@ class Window(Adw.ApplicationWindow):
     def head_row(self, kind, what):
         """A row that isn't a chat: see layout()."""
         box = Gtk.Box(spacing=8)
-        row = Gtk.ListBoxRow(child=box, selectable=False, css_classes=['ccc-group'])
+        row = Gtk.ListBoxRow(child=box, selectable=False, css_classes=['ccc-group', f'ccc-{kind}'])
         row.face, row.root, row.more, row.arrow, row.merged = None, what, None, None, []
         name = {'needs': 'Needs you', 'merged': ''}.get(kind, os.path.basename(what) or what)
+        if kind == 'tree' and main_checkout(what) == what:
+            name = 'Main checkout'
+        if kind in ('tree', 'bare', 'merged'):
+            box.set_margin_start(16)
         if kind == 'bare':
             row.go = lambda: self.new_dialog(what)
-            box.set_margin_start(22)
+            box.append(Gtk.Image(icon_name='list-add-symbolic', css_classes=['ccc-sub']))
             row.set_tooltip_text(f'{what}\nNo chat here: click to start one')
         else:
-            row.go = lambda: self.fold(f'merged:{what}' if kind == 'merged' else what)
+            row.go = lambda: self.fold(fold_key(kind, what))
             row.arrow = Gtk.Image()
             box.append(row.arrow)
             row.set_tooltip_text(('' if kind in ('needs', 'merged') else what + '\n') + 'Click to fold / unfold')
         row.name = label(name, {'needs': 'ccc-amber', 'repo': '', 'tree': ''}.get(kind, 'ccc-sub'),
-                         'caption' if kind == 'merged' else 'body' if kind == 'bare' else 'caption-heading',
+                         {'merged': 'caption', 'bare': 'body', 'repo': 'title-4'}.get(kind, 'caption-heading'),
                          ellipsize=Pango.EllipsizeMode.END)
-        row.count, row.chip = label('', 'caption', 'ccc-sub', hexpand=True), label('')
+        row.count, row.chip = label('', 'caption', 'ccc-sub', hexpand=True, ellipsize=Pango.EllipsizeMode.END), label('')
         for w in (row.name, row.count, row.chip):
             box.append(w)
         if kind == 'repo':
@@ -2846,11 +2963,18 @@ class Window(Adw.ApplicationWindow):
             box.append(self.more_button(row))
         return row
 
+    def branch_of(self, root):
+        return _heads.get(root, '') if main_checkout(root) == root else self.branches.get(root, '')
+
     def head_face(self, kind, what, folded, more=None):
         """What can change on a head_row; more = its number of chats, or the merged worktrees."""
-        shut = f'merged:{what}' not in folded and not self.filter.get_text().strip() if kind == 'merged' else what in folded
+        shut = f'merged:{what}' not in folded and not self.filter.get_text().strip() if kind == 'merged' else fold_key(kind, what) in folded
+        branch = self.branch_of(what) if kind in ('tree', 'bare') else ''
+        under = f"{more} chat{'s' if more != 1 else ''}" if shut and kind in ('repo', 'tree') and more else str(more) if shut and kind == 'needs' else ''
+        if kind == 'tree' and not more:
+            under = 'in Needs you'
         return (shut, f"{len(more)} merged worktree{'s' if len(more) > 1 else ''}" if kind == 'merged' else '',
-                str(more) if shut and kind != 'merged' and more else '', pr_chip(self.prs.get(what)),
+                ' · '.join(filter(None, (branch if branch != os.path.basename(what) else '', under))), pr_chip(self.prs.get(what)),
                 more if kind == 'merged' else [])
 
     def fill_head(self, row, shut, name, count, chip, merged):
@@ -2897,10 +3021,10 @@ class Window(Adw.ApplicationWindow):
     def chat_face(self, root, under, s):
         """What can change on a chat's row; under: see layout()."""
         main, unread, pr = main_checkout(root), self.unread(s), self.prs.get(root)
-        branch = _heads.get(main, '') if root == main else self.branches.get(root, '')
-        # where a chat works, unless its name or the head over it says so
-        at = (os.path.basename(main) if under in ('needs', 'card') else branch if root == main else
-              os.path.basename(root) if under == 'repo' and os.path.basename(root) != name_of(s) else '')
+        branch = self.branch_of(root)
+        # where a chat works, unless the heads over it say so
+        at = (os.path.basename(main) + (f' › {os.path.basename(root)}' if root != main else '')
+              if under == 'needs' else '')
         files = _counts.get(root, (0, 0, None))[2]
         stage = stage_text(self.state.get('stages', {}).get(s['sessionId']))
         mates = f" · {len(s['team'])} teammate{'s' * (len(s['team']) != 1)}" if under == 'card' and s['team'] else ''
@@ -2908,14 +3032,15 @@ class Window(Adw.ApplicationWindow):
             name_of(s), where(s, unread), s['cwd'].replace(HOME, '~', 1), branch and f'Branch {branch}',
             pr and f'PR {pr_chip(pr)[0]}', files and f"{files} changed file{'s' if files > 1 else ''}", stage and f'Stage: {stage[1]}')))
         return (lamp_of(s, unread), name_of(s), age_text(s.get('statusUpdatedAt'), time.time()), where(s, unread, at) + mates,
-                ci_chip(pr), f'±{files}' if files else '', stage, under == 'tree', tip)
+                None if under == 'tree' else ci_chip(pr), f'±{files}' if files else '', stage, under == 'tree', tip)
 
     def fill_chat(self, row, lamp, name, age, status, ci, files, stage, inset, tip):
-        row.get_child().set_margin_start(22 if inset else 0)
+        row.get_child().set_margin_start(32 if inset else 0)
         row.tip.set_tooltip_text(tip)  # which turns it on
         row.tip.set_has_tooltip(not row.more.get_active())
         row.lamp.set_css_classes(['ccc-lamp', lamp])
         (row.add_css_class if lamp == 'waiting' else row.remove_css_class)('ccc-waiting')
+        (row.add_css_class if lamp == 'unread' else row.remove_css_class)('ccc-unread')
         row.name.set_label(name)
         row.name.set_css_classes(['heading' if lamp in ('waiting', 'unread') else 'body'])
         row.age.set_label(age)
@@ -2948,12 +3073,17 @@ class Window(Adw.ApplicationWindow):
         self.views.set_visible_child_name('board' if board else 'chat')
         child = self.stack.get_visible_child()
         if board:
-            first = next(iter(self.cards.values()), None)
+            first = self.lists['waiting'].get_row_at_index(0) or next(iter(self.cards.values()), None)
             (first or self.btn_board).grab_focus()
         elif isinstance(child, Page):
             child.chat.grab_focus()
         self.draw_title()
         self.tick()
+
+    def column_of(self, s):
+        """A chat's column on the board: 'waiting' is Your turn, also for one that finished and wasn't opened since."""
+        group = group_of(s)
+        return 'waiting' if group == 'idle' and self.unread(s) else group
 
     def draw_board(self):
         """A card for every chat, whatever Projects filters. They live and change in place like its rows."""
@@ -2963,23 +3093,28 @@ class Window(Adw.ApplicationWindow):
         for s, root in self.every_chat():
             card = self.cards[s['pid'], s['sessionId']] = old.pop((s['pid'], s['sessionId']), None) or self.chat_card()
             card.session, card.root, card.pos = s, root, len(self.cards)
-            group = group_of(s)
+            asks = group_of(s) == 'waiting'
+            group = self.column_of(s)
             groups[group] += 1
             face = self.chat_face(root, 'card', s)
             if face != card.face:
                 card.face = face
                 self.fill_chat(card, *face)
-            card.foot.set_visible(group == 'waiting')
+            main, branch = main_checkout(root), self.branch_of(root)
+            card.place.set_label(f"{os.path.basename(main)} › {'main checkout' if root == main else os.path.basename(root)}"
+                                 + (f' · branch {branch}' if branch else ''))
+            card.foot.set_visible(asks)
             output, asked = self.outputs.get(s['pid'], ('', None))
-            asked = asked if group == 'waiting' else None
+            asked = asked if asks else None
             if asked != card.asked:
                 self.fill_answers(card, asked)
             output = asked['text'] if asked else output
+            card.output.set_css_classes(['monospace', 'ccc-output'] if asks else ['ccc-reply'])  # a question can hold a command
             if output != card.output.get_label():
                 card.output.set_label(output)
             card.output.set_visible(bool(output))
             if group == 'waiting':
-                waiting.append((s['pid'], output, asked))
+                waiting.append((s['pid'], asks and output, asked))
             if card.get_parent() is not self.lists[group] and not (held and card.get_parent()):
                 focused = card.get_state_flags() & Gtk.StateFlags.FOCUS_WITHIN
                 if card.get_parent():
@@ -2989,11 +3124,12 @@ class Window(Adw.ApplicationWindow):
                     card.grab_focus()
         for card in old.values():
             card.get_parent().remove(card)
-        order = [(key, group_of(card.session)) for key, card in self.cards.items()]
+        order = [(key, self.column_of(card.session)) for key, card in self.cards.items()]
         for group, cards in self.lists.items():
             if order != self.card_order and not held:
                 cards.invalidate_sort()
-            self.heads[group].set_label(f'{dict(SHOWS)[group]} · {groups[group]}')
+            self.heads[group].set_label(f"{'Your turn' if group == 'waiting' else dict(SHOWS)[group]} · {groups[group]}")
+        self.lists['waiting'].get_parent().set_visible(self.lists['waiting'].get_row_at_index(0) is not None)  # empty: the others get its room
         self.card_order = None if held else order
         if waiting != self.asking:
             self.asking, self.asking_since = waiting, time.monotonic()
@@ -3005,8 +3141,10 @@ class Window(Adw.ApplicationWindow):
         line, box = card.get_child(), Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         card.set_child(None)
         card.tip = line  # on the whole card it would cover the answers
+        card.place = label('', 'caption', 'ccc-sub', ellipsize=Pango.EllipsizeMode.MIDDLE)  # its repo, worktree and branch
+        card.name.get_parent().get_parent().insert_child_after(card.place, card.name.get_parent())
         card.asked, card.answers = None, Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, visible=False)
-        card.output = label('', 'monospace', 'ccc-output', wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, lines=3,
+        card.output = label('', wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, lines=5,
                             ellipsize=Pango.EllipsizeMode.END)
         card.foot, open_chat = Gtk.Box(spacing=10), Gtk.Button(label='Open chat', css_classes=['ccc-open-chat'])
         open_chat.connect('clicked', lambda *_: card.go())
@@ -3034,7 +3172,7 @@ class Window(Adw.ApplicationWindow):
         card.answers.set_sensitive(True)
         card.answers.set_visible(bool(asked and asked['options']))
         card.more_options.set_visible(bool(asked and asked['more']))
-        card.output.set_lines(-1 if asked else 3)
+        card.output.set_lines(-1 if asked else 5)
         card.output.set_ellipsize(Pango.EllipsizeMode.NONE if asked else Pango.EllipsizeMode.END)
 
     def open_card(self, card):
@@ -3172,16 +3310,32 @@ class Window(Adw.ApplicationWindow):
         files, last = files[:MAX_FILES], None
         for path in self.files.keys() - {f['path'] for f in files}:
             self.diff_box.remove(self.files.pop(path))
-        for f in files:
-            row = self.files.get(f['path']) or self.file_row(f['path'])
+        groups = by_service(files)
+        grouped = len(groups) > 1  # one service needs no row of its own
+        for name in self.services.keys() - {name for name, _ in groups if grouped}:
+            self.diff_box.remove(self.services.pop(name))
+
+        def place(row):
+            nonlocal last
             if row.get_prev_sibling() is not last or not row.get_parent():
                 (self.diff_box.reorder_child_after if row.get_parent() else self.diff_box.insert_child_after)(row, last)
             last = row
-            mine = [n for n in notes if n['file'] == f['path']]
-            sig = sid, f, [(dict(n), n is self.editing) for n in mine]
-            if sig != row.sig:
-                row.sig, row.f, row.mine = sig, f, mine
-                self.fill_file(row)
+        for name, group in groups:
+            shut = grouped and name in self.state.get('shut_services', [])
+            if grouped:
+                head = self.services.get(name) or self.service_row(name)
+                place(head)
+                self.fill_service(head, group, shut, sum(n['file'] in {f['path'] for f in group} for n in notes))
+            for f in group:
+                row = self.files.get(f['path']) or self.file_row(f['path'])
+                place(row)
+                row.set_visible(not shut)
+                row.parts[2].set_label(os.path.dirname(f['path'].partition('/')[2] if grouped and name else f['path']))
+                mine = [n for n in notes if n['file'] == f['path']]
+                sig = sid, f, [(dict(n), n is self.editing) for n in mine]
+                if sig != row.sig:
+                    row.sig, row.f, row.mine = sig, f, mine
+                    self.fill_file(row)
         for w in (self.diff_text, self.lost_notes):
             if w.get_parent():
                 self.diff_box.remove(w)
@@ -3199,6 +3353,33 @@ class Window(Adw.ApplicationWindow):
         count = len(self.state.get('notes', {}).get(sid, []))
         self.send.set_visible(bool(count))
         self.send.set_label(f"Send {count} note{'s' if count > 1 else ''} to Claude")
+
+    def service_row(self, name):
+        """The row over a service's files in Changes; a click folds them. Folds are kept for all chats."""
+        head = Gtk.Box(spacing=8)
+        row = Gtk.Button(child=head, css_classes=['flat', 'ccc-service'])
+        row.parts = (Gtk.Image(), label(name or 'Repo root', 'heading', ellipsize=Pango.EllipsizeMode.MIDDLE),
+                     label('', 'ccc-sub', hexpand=True), label('', 'caption', 'ccc-blue'), label('', 'success'), label('', 'error'))
+        for w in row.parts:
+            head.append(w)
+
+        def fold(*_):
+            self.state['shut_services'] = sorted(set(self.state.get('shut_services', [])) ^ {name})
+            self.write_state()
+            self.diff_sig = None
+            self.draw_diff()
+        row.connect('clicked', fold)
+        self.services[name] = row
+        return row
+
+    def fill_service(self, row, files, shut, notes):
+        arrow, _, count, noted, adds, dels = row.parts
+        arrow.set_from_icon_name('pan-end-symbolic' if shut else 'pan-down-symbolic')
+        count.set_label(str(len(files)))
+        noted.set_visible(bool(notes) and shut)
+        noted.set_label(f"{notes} note{'s' if notes > 1 else ''}")
+        adds.set_label(f"+{sum(f['adds'] for f in files)}")
+        dels.set_label(f"−{sum(f['dels'] for f in files)}")
 
     def file_row(self, path):
         head = Gtk.Box(spacing=8, tooltip_text=f'{path}\nClick a line of its diff to write a note for Claude')
@@ -3433,6 +3614,8 @@ class App(Adw.Application):
             .ccc-chip { padding: 2px 5px; min-height: 24px; min-width: 0; font-size: 0.86em; font-weight: normal; }
             row.ccc-chat { padding: 4px 6px 5px 10px; }
             row.ccc-group { padding: 0 6px 0 8px; min-height: 30px; }
+            row.ccc-group .title-4 { font-size: 1.05em; }
+            row.ccc-repo { margin-top: 10px; }
             row.ccc-waiting { background: alpha(#f5c211, 0.16); }
             row.ccc-waiting:selected { background: alpha(#f5c211, 0.26); }
             .ccc-amber { color: mix(#f5c211, @window_fg_color, 0.65); }
@@ -3456,9 +3639,15 @@ class App(Adw.Application):
             .ccc-pills flowboxchild { padding: 0; }
             .ccc-goto { padding: 0 8px; min-height: 38px; }
             .ccc-board { background: none; }
-            .ccc-board row.ccc-chat { padding: 10px 14px 12px 14px; margin-bottom: 10px; border-radius: 12px; }
-            .ccc-board row.ccc-chat:not(.ccc-waiting) { background: alpha(currentColor, 0.08); }
-            .ccc-board row.ccc-chat:not(.ccc-waiting):hover { background: alpha(currentColor, 0.12); }
+            .ccc-lane { background: alpha(currentColor, 0.035); border-radius: 16px; padding: 12px 10px 4px 10px; }
+            .ccc-board row.ccc-chat { padding: 12px 14px; margin-bottom: 8px; border-radius: 12px;
+                                      border: 1px solid alpha(currentColor, 0.08); }
+            .ccc-board row.ccc-chat:not(.ccc-waiting) { background: alpha(currentColor, 0.06); }
+            .ccc-board row.ccc-chat:not(.ccc-waiting):hover { background: alpha(currentColor, 0.1); }
+            .ccc-board row.ccc-chat.ccc-unread { background: alpha(#3584e4, 0.16); border-color: alpha(#3584e4, 0.4); }
+            .ccc-board row.ccc-chat.ccc-unread:hover { background: alpha(#3584e4, 0.22); }
+            .ccc-board row.ccc-waiting { border-color: alpha(#f5c211, 0.4); }
+            .ccc-reply { opacity: 0.9; }
             .ccc-board row.ccc-waiting:hover { background: alpha(#f5c211, 0.22); }
             .ccc-output { background: #1d1d20; color: #dededf; border-radius: 8px; padding: 8px 12px; }
             .ccc-open-chat { min-height: 24px; }
@@ -3468,6 +3657,7 @@ class App(Adw.Application):
             .ccc-section:hover { background: alpha(currentColor, 0.07); }
             .ccc-diff, .ccc-diff text { background: #1d1d20; color: #dededf; }  /* dark in both themes, like the terminals */
             .ccc-file title { min-height: 30px; }
+            .ccc-service { min-height: 28px; padding: 2px 6px; margin-top: 6px; }
             .ccc-note { background: #99c1f1; color: #10233a; border-radius: 7px; }
             .ccc-note button { color: inherit; font-weight: normal; padding: 4px 8px; min-height: 22px; min-width: 0; }
             .ccc-noting entry, .ccc-noting button { color: #f6f5f4; background: #36363a; }

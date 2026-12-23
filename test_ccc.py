@@ -108,30 +108,31 @@ def test_layout():
     # a repo's own chat, a worktree with one chat, one with two of which one waits, and one without
     repos = [('/r', [idle]), ('/r/one', [busy]), ('/r/two', [wait, chat(name='b')])]
     trees = {'/r': [('/r/one', 'one'), ('/r/two', 'x/two'), ('/r/none', '')]}
-    whole = ['needs needs 1', 'wait needs', 'repo r 3', 'busy repo', 'tree two 1', 'b tree', 'idle repo', 'bare none']
+    whole = ['needs needs 1', 'wait needs', 'repo r 3', 'tree one 1', 'busy tree', 'tree two 1', 'b tree', 'tree r 1', 'idle tree', 'bare none']
     assert rows(repos, trees) == whole
-    assert rows(repos, trees, sort='name') == ['needs needs 1', 'wait needs', 'repo r 3', 'busy repo', 'idle repo', 'tree two 1', 'b tree', 'bare none']
+    assert rows(repos, trees, sort='name') == ['needs needs 1', 'wait needs', 'repo r 3', 'tree r 1', 'idle tree', 'tree one 1', 'busy tree', 'tree two 1', 'b tree', 'bare none']
     assert rows(repos, trees, folded=['needs']) == [whole[0], *whole[2:]]
     assert rows(repos, trees, folded=['/r']) == whole[:3]
     assert rows(repos, trees, folded=['/r/two']) == [r for r in whole if r != 'b tree']
-    assert rows(repos, trees, folded=['/r/one', '/gone']) == whole              # one chat: nothing to fold; an old state file
+    assert rows(repos, trees, folded=['main:/r', '/gone']) == [r for r in whole if r != 'idle tree']  # the main checkout alone, not its repo
+    assert rows([('/r', [idle])]) == ['repo r 1', 'idle repo']                   # a plain folder has no worktrees
     # the filter chips leave out the worktrees without a chat
     assert rows(repos, trees, show='waiting') == ['needs needs 1', 'wait needs']
-    assert rows(repos, trees, show='busy') == ['repo r 1', 'busy repo']
-    assert rows(repos, trees, show='idle') == ['repo r 2', 'tree two 1', 'b tree', 'idle repo']
+    assert rows(repos, trees, show='busy') == ['repo r 1', 'tree one 1', 'busy tree']
+    assert rows(repos, trees, show='idle') == ['repo r 2', 'tree two 1', 'b tree', 'tree r 1', 'idle tree']
     # a search: chats by name, repo, folder; worktrees by folder and branch
-    assert rows(repos, trees, text='ONE') == ['repo r 1', 'busy repo', 'bare none']
+    assert rows(repos, trees, text='ONE') == ['repo r 1', 'tree one 1', 'busy tree', 'bare none']
     assert rows([('/r', [idle])], trees, text='x/two') == ['repo r 0', 'bare two']
     assert rows(repos, trees, text='zzz') == []
     # merged worktrees: only those without a chat, also when that chat waits or is filtered out; they start folded
     merged = {'/r': [('/r/one', ''), ('/r/m1', ''), ('/r/m2', '')]}
-    assert rows([('/r/one', [wait])], merged, ['/r/one', '/r/m1', '/r/m2']) == ['needs needs 1', 'wait needs', 'repo r 0', "merged r ['/r/m1', '/r/m2']"]
+    assert rows([('/r/one', [wait])], merged, ['/r/one', '/r/m1', '/r/m2']) == ['needs needs 1', 'wait needs', 'repo r 0', 'tree one 0', "merged r ['/r/m1', '/r/m2']"]
     assert rows([('/r/one', [idle])], merged, ['/r/one', '/r/m1'], ['merged:/r'])[-3:] == ['bare m2', "merged r ['/r/m1']", 'bare m1']
     assert rows([('/r/one', [idle])], merged, ['/r/one', '/r/m1'], text='m1') == ['repo r 0', "merged r ['/r/m1']", 'bare m1']
     # a finished worktree goes last, unless that is switched off
     two = [('/r/a', [chat(name='a')]), ('/r/b', [chat(name='b')])]
-    assert rows(two, finished=['/r/a']) == ['repo r 2', 'b repo', 'a repo']
-    assert rows(two, finished=['/r/a'], finished_last=False) == ['repo r 2', 'a repo', 'b repo']
+    assert rows(two, finished=['/r/a']) == ['repo r 2', 'tree b 1', 'b tree', 'tree a 1', 'a tree']
+    assert rows(two, finished=['/r/a'], finished_last=False) == ['repo r 2', 'tree a 1', 'a tree', 'tree b 1', 'b tree']
     # repos follow their first chat; a repo whose only chat waits keeps its head
     assert rows([('/a', [idle]), ('/b', [busy]), ('/c', [wait])]) == ['needs needs 1', 'wait needs', 'repo b 1', 'busy repo', 'repo a 1', 'idle repo', 'repo c 0']
     new, old = chat(name='new', startedAt=2, statusUpdatedAt=1), chat(name='old', startedAt=1, statusUpdatedAt=2)
@@ -178,6 +179,28 @@ def test_ci_chip():
     assert ccc.ci_chip(pr(checks='passing')) == ('CI ✓', 'success')
     assert ccc.ci_chip(pr('MERGED', 'failing')) == ('merged', 'success')
     assert ccc.ci_chip(pr('CLOSED', 'passing'))[0] == 'closed'
+
+
+def test_by_service():
+    def paths(*names):
+        return [(name, [f['path'] for f in files]) for name, files in ccc.by_service([{'path': p} for p in names])]
+    assert paths('doc-api/a.ts', 'README.md', 'doc-api/x/b.ts', 'api/c.ts', 'doc-api/new.ts') == [  # untracked files come last from git
+        ('api', ['api/c.ts']), ('doc-api', ['doc-api/a.ts', 'doc-api/x/b.ts', 'doc-api/new.ts']), ('', ['README.md'])]
+    assert paths() == []
+
+
+def test_code_colors():
+    """Every colored piece must be the right text at the right place: the offsets go straight into the text view."""
+    if not ccc.pygments:
+        return
+    lines = ['@@ -1,4 +1,5 @@ x', ' /* old', '-gone */ const a = 1;', '+still', '+*/ const total = await getAll("x é👍");', ' // end', '@@ -9 +9 @@', '+return Foo;']
+    got = {(i, lines[i][a:b]): color for i, a, b, color in ccc.code_colors('api/a.tsx', lines)}
+    blue, purple, green, text, call = '#569cd6', '#c586c0', '#6a9955', '#ce9178', '#dcdcaa'
+    assert got[1, '/* old'] == got[2, 'gone */'] == got[3, 'still'] == got[4, '*/'] == got[5, '// end'] == green, got
+    assert got[2, 'const'] == got[4, 'const'] == blue and got[4, 'await'] == got[7, 'return'] == purple
+    assert got[4, 'getAll'] == call and got[4, 'total'] == '#9cdcfe' and got[7, 'Foo'] == '#4ec9b0'
+    assert any(i == 4 and 'x é👍' in piece and color == text for (i, piece), color in got.items())
+    assert ccc.code_colors('no.suchkind', lines) == ccc.code_colors('a.ts', []) == []
 
 
 def test_notes():
@@ -335,8 +358,29 @@ def test_one_click():
 def test_last_output():
     box = '\n'.join([NAMED, '❯\xa0Try "fix lint errors"', RULE, '  5h 38% | Sonnet', '  ⏸ manual mode on'])
     assert ccc.last_output('● Write(a.txt)\n  ⎿  Wrote 1 line\n\n● Created a.txt\n\n✻ Cogitated for 2s\n\n' + box, False) == (
-        '● Write(a.txt)\n  ⎿  Wrote 1 line\n● Created a.txt\n✻ Cogitated for 2s')
+        'Created a.txt')
     assert ccc.last_output('✽ Galloping…\n  ⎿  Tip: Run /doctor\n\n' + box, False) == '✽ Galloping…'
+    said = """● Bash(ls)
+  ⎿  a.txt
+     b.txt
+
+● The draft PR is open.
+  - PROD: there is no migration. Everyone gets a 401 until you add a
+    pharmacy's key.
+
+  I haven't checked
+  the CI run.
+
+✻ Churned for 8m 22s · done 2:02 PM
+                                        new task? /clear to save 275.3k tokens
+∷ This conversation is also open in another terminal ("x",
+  ~/x, idle for 2h)
+
+"""
+    assert ccc.last_output(said + box, False) == ("The draft PR is open.\n- PROD: there is no migration. Everyone gets a 401 until you add a "
+                                                  "pharmacy's key.\nI haven't checked the CI run.")
+    assert ccc.last_output('● Read it.\n\n  ⎿  Loaded\n     x/CLAUDE.md\n\n' + box, False) == 'Read it.'
+    assert ccc.last_output('● Done.\n\n❯ and now\n  the tests\n\n' + box, False) == 'You: and now the tests'
     assert ccc.last_output(asks(*COMMAND, *YES_NO), True).startswith('Bash command\nList the files\nls -a')
     assert ccc.last_output('', False) == ccc.last_output('', True) == ''
 

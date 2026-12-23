@@ -5,7 +5,7 @@ set -euo pipefail
 repo="$(cd "$(dirname "$0")" && pwd)"
 
 need=()
-for p in python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-vte-3.91 tmux git; do
+for p in python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-vte-3.91 python3-pygments tmux git; do
   dpkg -s "$p" >/dev/null 2>&1 || need+=("$p")
 done
 if ((${#need[@]})); then
