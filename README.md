@@ -9,7 +9,7 @@ chats running and the next launch shows them again.
 CCC starts at login. After a reboot (tmux gone), it resumes each chat with `claude --resume`
 in its folder, with its terminal tabs.
 
-![CCC: Projects with the chats that need you on top, a chat with a terminal under it, and its changes with a note on a line](images/main.png)
+![CCC: Projects with the quick buttons on a row, a chat with a terminal under it, and its changes with a note on a line](images/main.png)
 
 ## Install
 
@@ -28,26 +28,30 @@ Open CCC from the app grid, or run `ccc-app`.
 
 ## What it does
 
-- **Projects:** the chats that need you on top, then every other chat, under its repo and its
-  worktree (or **master**, the repo's main folder, with its branch when that is another one). Click a repo or worktree to fold it. Every git worktree of the repo is
-  listed; the dim ones have no chat: click one to start a chat in it. Search, or filter with All / Needs you / Working / Idle; sort from
-  the button next to the filter.
+- **Projects:** every chat under its repo and its worktree (or **master**, the repo's main folder, with its branch when that
+  is another one). The list stays put: repos and worktrees go by name with master always first, a new chat comes last, and a chat
+  that starts to work or needs you only changes its color. Drag a repo, a worktree or a chat to put it where you want it: a worktree stays in its repo,
+  a chat in its worktree, and master first. Click a repo or worktree to fold it. Every git worktree of the repo is
+  listed; the dim ones have no chat: click one to start a chat in it. Search, or filter with All / Needs you / Working / Idle.
 - **Rows:** a chat's status dot, name, stage and how long ago its status changed. A worktree shows its PR's result
   (`✓` = CI passes, `CI ✗`, `merged`). Hover for the rest: status, changed files, folder, branch and PR.
+- **Quick buttons** on the row under the pointer: a repo adds a worktree (green), a worktree or master adds a chat, the pencil (blue)
+  renames, the bin (red) deletes a worktree or closes a chat. On a repo it closes all its chats, never its folder. All of them ask first.
+  Renaming a repo or worktree only changes what Projects calls it, not its folder or branch.
 - **⋮** on a row (or a right-click): rename the chat, copy it to a new one, start another one there, open its pull request, set its
   stage, close it, or delete its worktree.
 - **Status:** an amber dot marks a chat that needs you, a thick blue ring one that is working, a solid green
   dot one that finished and that you haven't opened since, and a thin gray ring an idle one (dashed: a
   background chat; with a center dot: a chat running outside CCC).
-- **New chat:** pick the repo and where the chat works (the current folder, master or a new
+- **New chat**, at the bottom of Projects: pick the repo (those with chats come first, then every repo in your Documents folder; *Add repo…*
+  adds one from anywhere else) and where the chat works (the current folder, master or a new
   worktree), a name (empty = none) and, if you like, a first message. Started from a worktree or master in Projects,
   it only asks for the name. Alt+R or ⋮ renames a chat.
 - **Copy to a new chat:** ⋮ on a chat starts a new one in the same folder that begins with the whole conversation so far;
   the original stays as it is.
-- **Go to… (Alt+K):** type part of a chat's name, its repo or an action, then Enter.
 - **N need you**, in the header, or Alt+W: the next chat that waits for you. The chip next to the chat's name
   opens its pull request.
-- **Board (Alt+0):** a preview of every conversation on one page: the chats that need your attention on top, with what they ask,
+- **Board (Alt+0, or the *Chat / Board* switch on top of Projects):** a preview of every conversation on one page: the chats that need your attention on top, with what they ask,
   then all others with the last thing Claude said, finished ones first. Filter by All, Needs you, Working, Finished or Idle.
   Click a card (or press Enter on it) to open the chat; ⋮ works as in Projects. The keys for the open chat
   do nothing while the board covers it. A waiting chat that asks one question with a few answers can be answered
@@ -106,10 +110,9 @@ A chat that leads an agent team shows its teammates live on the right, next to t
 
 | Keys | Action |
 | --- | --- |
-| Alt+↑ / Alt+↓ | previous / next chat shown in Projects (sorted, filtered and folded as you see it) |
-| Alt+0 | the board of all chats (again: back to the chat) |
+| Alt+↑ / Alt+↓ | previous / next chat shown in Projects (filtered and folded as you see it) |
+| Alt+0 | switch between the chat and the board of all chats |
 | Alt+W | next chat that needs you |
-| Alt+K | go to a chat or action |
 | Alt+N | new chat (Ctrl+Enter in its window: start) |
 | Shift+Enter / Alt+Enter | a new line in the message to Claude |
 | Alt+O | resume a past chat |
