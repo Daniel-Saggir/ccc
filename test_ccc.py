@@ -27,6 +27,15 @@ def test_neighbour():
     assert ccc.neighbour(['a'], 'a', 1) == ccc.neighbour(['a'], 'a', -1) == 'a'
 
 
+def test_repo_choices():
+    with tempfile.TemporaryDirectory() as d:
+        for path in ('docs/b/.git', 'docs/A/.git', 'docs/plain', 'docs/tree', 'else/b', 'else/z'):
+            os.makedirs(f'{d}/{path}')
+        open(f'{d}/docs/tree/.git', 'w').close()  # a worktree: listed under its repo
+        got = ccc.repo_choices({f'{d}/else/z'}, [f'{d}/else/b', f'{d}/gone', f'{d}/docs/A'], f'{d}/docs')
+        assert got == [(f'{d}/else/z', 'z'), (f'{d}/docs/A', 'A'), (f'{d}/docs/b', f'{d}/docs/b'), (f'{d}/else/b', f'{d}/else/b')]
+
+
 def test_now_unread():
     def after(old, *statuses, seen=False):
         """old's entry after these refreshes, written back the way Window.remember does."""

@@ -34,6 +34,7 @@ CLAUDE = os.environ.get('CCC_CLAUDE', 'claude --dangerously-skip-permissions')
 PREFIX = os.environ.get('CCC_PREFIX', 'ccc-app-')
 REPO = os.path.dirname(os.path.realpath(__file__))  # the git checkout install.sh links to
 STATE = f'{HOME}/.config/{PREFIX}state.json'
+DOCS = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOCUMENTS) or f'{HOME}/Documents'  # its repos are offered for a new chat
 CONTROL = f"{os.environ.get('XDG_RUNTIME_DIR', '/tmp')}/{PREFIX}control.sock"  # for ccc-term
 VIEW = 'ccc-view-'  # grouped tmux sessions the Teammates pane looks through
 SHELL = os.environ.get('SHELL', '/bin/bash')
@@ -42,7 +43,7 @@ HELP = '''Alt+↑ / Alt+↓   previous / next chat shown in Projects
 Alt+0   board: a preview of every chat (again: back to the chat)
 Alt+W   next chat that needs you
 Alt+K   go to a chat or action
-Alt+N   new chat (current folder, master or new worktree)
+Alt+N   new chat (any repo; current folder, master or new worktree)
 Alt+O   resume a past chat
 Alt+X   close the chat
 Alt+R   rename the chat
@@ -103,6 +104,16 @@ def main_checkout(root):
                                     capture_output=True, text=True).stdout.strip()
         _mains[root] = os.path.dirname(common) if os.path.basename(common) == '.git' else root
     return _mains[root]
+
+
+def repo_choices(active, added=(), docs=DOCS):
+    """The repos a new chat can start in, as [(folder, name)]: those with chats, then those in docs and the added ones."""
+    found = {os.path.dirname(git) for git in glob.glob(f'{glob.escape(docs)}/*/.git') if os.path.isdir(git)}  # a worktree's is a file
+    found.update(filter(os.path.isdir, added))
+    by_name = lambda root: (os.path.basename(root).lower(), root)
+    roots = sorted(active, key=by_name) + sorted(found - set(active), key=by_name)
+    names = [os.path.basename(root) for root in roots]
+    return [(root, name if name and names.count(name) == 1 else root.replace(HOME, '~', 1)) for root, name in zip(roots, names)]
 
 
 def stat(pid):
@@ -1499,11 +1510,20 @@ class NewChat(Adw.Dialog):
     def __init__(self, win, cwd, where):
         super().__init__(title='New chat', content_width=500)
         self.win, self.cwd, self.home = win, cwd, main_checkout(repo_root(cwd))
-        repos = sorted({self.home, *(main_checkout(root) for root, _ in win.repos)}, key=lambda root: os.path.basename(root).lower())
         self.repo, self.where = self.home, where
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_start=20, margin_end=20, margin_top=20)
         box.append(label('New chat', 'title-3'))
-        self.repos = self.pills(box, 'Repo', [(root, os.path.basename(root) or root, root) for root in repos], self.pick_repo)
+        self.repos = Gtk.DropDown(hexpand=True, enable_search=True, search_match_mode=Gtk.StringFilterMatchMode.SUBSTRING,
+                                  expression=Gtk.PropertyExpression.new(Gtk.StringObject, None, 'string'))
+        self.picked = self.repos.connect('notify::selected', lambda *_: self.pick_repo(self.choices[self.repos.get_selected()][0]))
+        self.list_repos()
+        add = Gtk.Button(label='Add repo…', tooltip_text='Choose a folder that is not in the list')
+        add.connect('clicked', lambda *_: win.pick_folder(self.add_repo))
+        line = Gtk.Box(spacing=6)
+        line.append(self.repos)
+        line.append(add)
+        box.append(label('Repo', margin_top=8, mnemonic_widget=self.repos))
+        box.append(line)
         self.places = self.pills(box, 'Where it works', [('here', 'Current folder', None), ('main', 'master', None),
                                                          ('tree', 'New worktree', None)], self.pick_place)
         self.path = label('', 'caption', 'ccc-sub', ellipsize=Pango.EllipsizeMode.START)
@@ -1556,6 +1576,18 @@ class NewChat(Adw.Dialog):
         box.append(flow)
         return buttons
 
+    def list_repos(self):
+        """Fill the list of repos, with self.repo chosen."""
+        self.choices = repo_choices({self.home, *(main_checkout(root) for root, _ in self.win.repos)}, self.win.state.get('added', []))
+        with self.repos.handler_block(self.picked):  # a new list first selects its first repo
+            self.repos.set_model(Gtk.StringList.new([name for _, name in self.choices]))
+            self.repos.set_selected([root for root, _ in self.choices].index(self.repo))
+
+    def add_repo(self, folder):
+        self.repo = main_checkout(repo_root(folder))
+        self.list_repos()
+        self.sync()
+
     def pick_repo(self, repo):
         self.repo = repo
         self.sync()
@@ -1574,9 +1606,8 @@ class NewChat(Adw.Dialog):
         self.places['tree'].set_sensitive(os.path.isdir(os.path.join(self.repo, '.git')))  # a plain folder has no worktrees
         if not self.places[self.where].get_sensitive():
             self.where = 'main'
-        for buttons, chosen in ((self.repos, self.repo), (self.places, self.where)):
-            for value, button in buttons.items():
-                button.set_active(value == chosen)
+        for value, button in self.places.items():
+            button.set_active(value == self.where)
         tree, name = self.where == 'tree', self.name.get_text().strip()
         named = name or ('wt-xxxxxx' if tree else '')  # as long as the random name
         path = {'here': self.cwd, 'main': self.repo, 'tree': f'{self.repo}/.claude/worktrees/{named}'}[self.where]
@@ -2069,7 +2100,7 @@ class Window(Adw.ApplicationWindow):
                     ('Show or hide the board', '<Alt>0', lambda: self.flip(self.btn_board)),
                     ('New chat…', '<Alt>n', self.new_dialog), ('New worktree…', '', lambda: self.new_dialog(where='tree')),
                     ('New chat in master…', '', lambda: self.name_chat(main_checkout(repo_root(self.current_cwd())))),
-                    ('New chat in folder…', '', self.pick_folder), ('Resume a past chat', '<Alt>o', self.resume_chat),
+                    ('Add a repo…', '', lambda: self.pick_folder(self.new_dialog)), ('Resume a past chat', '<Alt>o', self.resume_chat),
                     ('Rename this chat…', '<Alt>r', self.rename), ('Copy to a new chat…', '', self.copy_chat), ('Close this chat…', '<Alt>x', self.close_chat),
                     ('Show the plan', '<Alt>p', self.show_plan), ('Open in VS Code', '<Alt>e', self.open_code), ('Links and files…', '<Alt>l', self.show_links),
                     ('Show or hide the terminal', '<Alt>j', lambda: self.toggle_term(True)),
@@ -2149,9 +2180,11 @@ class Window(Adw.ApplicationWindow):
             line.append(label(text, hexpand=True, ellipsize=Pango.EllipsizeMode.END))
             line.append(label(keys, 'ccc-key', valign=Gtk.Align.CENTER))
             return line
-        new = Adw.SplitButton(child=nav('list-add-symbolic', 'New chat', 'Alt+N'), css_classes=['ccc-new'],
-                              dropdown_tooltip='More ways to start a chat', menu_model=action_menu(
-                                  ('New worktree…', 'New chat in master…', 'New chat in folder…', 'Resume a past chat', 'Copy to a new chat…')))
+        ways = Gio.Menu()
+        for titles in (('New worktree…', 'New chat in master…'), ('Resume a past chat', 'Copy to a new chat…'), ('Add a repo…',)):
+            ways.append_section(None, action_menu(titles))
+        new = Adw.SplitButton(child=nav('list-add-symbolic', 'New chat', 'Alt+N'), css_classes=['ccc-new'], direction=Gtk.ArrowType.UP,
+                              dropdown_tooltip='More ways to start a chat', menu_model=ways)
         new.connect('clicked', lambda *_: self.new_dialog())
         go = Gtk.Button(child=nav('edit-find-symbolic', 'Go to…', 'Alt+K'), css_classes=['flat', 'ccc-nav'], tooltip_text='Go to a chat or action')
         go.connect('clicked', lambda *_: self.go_to())
@@ -2241,10 +2274,10 @@ class Window(Adw.ApplicationWindow):
         hide.set_valign(Gtk.Align.CENTER)
         top.append(hide)
         navs = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, margin_start=8, margin_end=8)
-        for w in (new, go, self.btn_board):
+        for w in (go, self.btn_board):
             navs.append(w)
         self.left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=['ccc-sidebar'])
-        for w in (Gtk.WindowHandle(child=top), navs, left_body):
+        for w in (Gtk.WindowHandle(child=top), navs, left_body, new):
             self.left.append(w)
 
         # middle: one page per chat
@@ -2727,14 +2760,20 @@ class Window(Adw.ApplicationWindow):
     def resume_chat(self):
         self.new_chat(args='--resume')
 
-    def pick_folder(self):
+    def pick_folder(self, then):
+        """Add a repo (or a plain folder) to those a new chat can start in: then(the folder picked)."""
         def done(dialog, result):
             try:
-                folder = dialog.select_folder_finish(result)
+                folder = dialog.select_folder_finish(result).get_path()
             except GLib.Error:
                 return
-            self.new_dialog(folder.get_path())
-        dialog = Gtk.FileDialog(title='Start a chat in…', initial_folder=Gio.File.new_for_path(self.current_cwd()))
+            if not folder:  # not on this computer
+                return
+            root, added = main_checkout(repo_root(folder)), self.state.setdefault('added', [])
+            if root not in added:
+                added.append(root)
+            then(folder)
+        dialog = Gtk.FileDialog(title='Add a repo', accept_label='Add', initial_folder=Gio.File.new_for_path(DOCS))
         dialog.select_folder(self, None, done)
 
     def ring(self):
@@ -3973,7 +4012,7 @@ button.ccc-pr:hover { background: alpha(currentColor, 0.07); }
 button.ccc-nav { min-height: 32px; padding: 0 10px; border-radius: 9px; font-weight: normal; }
 button.ccc-nav:checked { background: alpha(currentColor, 0.12); }
 .ccc-nav image, .ccc-new image { opacity: 0.7; }
-splitbutton.ccc-new { margin-bottom: 6px; }
+splitbutton.ccc-new { margin: 8px; }
 splitbutton.ccc-new > button, splitbutton.ccc-new > menubutton > button { min-height: 32px; background: @accent_bg_color; color: @accent_fg_color; }
 splitbutton.ccc-new > button { padding: 0 10px; }
 splitbutton.ccc-new > menubutton > button { padding: 0 6px; }
