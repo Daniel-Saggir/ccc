@@ -44,8 +44,8 @@ Open CCC from the app grid, or run `ccc-app`.
   dot one that finished and that you haven't opened since, and a thin gray ring an idle one (dashed: a
   background chat; with a center dot: a chat running outside CCC).
 - **New chat**, at the bottom of Projects: pick the repo (those with chats come first, then every repo in your Documents folder; *Add repo…*
-  adds one from anywhere else) and where the chat works (the current folder, master or a new
-  worktree), a name (empty = none) and, if you like, a first message. Started from a worktree or master in Projects,
+  adds one from anywhere else) and where the chat works: in master, in a worktree you already
+  have, or in a new worktree, a name (empty = none) and, if you like, a first message. Started from a worktree or master in Projects,
   it only asks for the name. Alt+R or ⋮ renames a chat.
 - **Copy to a new chat:** ⋮ on a chat starts a new one in the same folder that begins with the whole conversation so far;
   the original stays as it is.
@@ -97,7 +97,7 @@ what Claude said last, its repo, worktree and branch, and its changed files, CI 
 
 ### New chat
 
-With *New worktree*, the name is also the branch, and the chat starts in its own copy of the repo.
+With *In a new worktree*, the name is also the branch, and the chat starts in its own copy of the repo.
 
 ![The New chat window, set to a new worktree](images/new-worktree.png)
 
