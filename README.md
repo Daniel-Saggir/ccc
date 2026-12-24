@@ -9,7 +9,7 @@ chats running and the next launch shows them again.
 CCC starts at login. After a reboot (tmux gone), it resumes each chat with `claude --resume`
 in its folder, with its terminal tabs.
 
-![CCC: Projects, a chat with a terminal under it, and its changes with a note on a line](images/main.png)
+![CCC: Projects with the quick buttons on a row, a chat with a terminal under it, and its changes with a note on a line](images/main.png)
 
 ## Install
 
