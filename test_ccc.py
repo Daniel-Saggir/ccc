@@ -143,6 +143,23 @@ def test_layout():
     assert rows([('/b', [wait]), ('/a', [idle])]) == ['repo a 1', 'idle repo', 'repo b 1', 'wait repo']
 
 
+def test_moved():
+    names = ['a', 'b', 'c']
+    assert ccc.moved([], names, 'a', 'c') == ['b', 'c', 'a'] and ccc.moved([], names, 'c', 'a') == ['c', 'a', 'b']
+    assert ccc.moved([], names, 'a', 'b') == ['b', 'a', 'c'] == ccc.moved([], names, 'b', 'a')
+    assert ccc.moved(['gone', 'c', 'x'], ['c', 'a', 'b'], 'b', 'c') == ['gone', 'b', 'c', 'x', 'a']
+    # only among its own kind, under the same head; master stays first
+    can = ccc.can_drop
+    assert can(('r',), ('s',)) and can(('r', 'a'), ('r', 'b')) and can(('r', 'a', '1'), ('r', 'a', '2')) and can(('r', 'r', '1'), ('r', 'r', '2'))
+    for path, target in ((('r',), ('r',)), (('r', 'a'), ('s', 'b')), (('r', 'a'), ('r', 'r')), (('r', 'r'), ('r', 'a')),
+                         (('r', 'a', '1'), ('r', 'b', '2')), (('r', 'a', '1'), ('r', 'a')), (('r', 'a'), ('s',))):
+        assert not can(path, target)
+    repos = [('/r', [chat(name='m')]), ('/r/one', [chat(name='x', sessionId='x'), chat(name='y', sessionId='y')]), ('/s', [chat(name='s')])]
+    trees = {'/r': [('/r/one', ''), ('/r/none', '')]}
+    assert rows(repos, trees, order=['/s', '/r/none', 'y', '/r']) == [
+        'repo s 1', 's repo', 'repo r 3', 'tree r 1', 'm tree', 'bare none', 'tree one 2', 'y tree', 'x tree']
+
+
 def test_chip_counts():
     repos = [('/r', [chat(name='a', status='waiting'), chat(name='b', status='busy')]), ('/s', [chat(name='c', status=None), chat(name='d', status='shell')])]
     assert ccc.chip_counts(repos) == {'all': 4, 'waiting': 1, 'busy': 1, 'idle': 2}

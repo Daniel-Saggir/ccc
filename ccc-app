@@ -65,6 +65,7 @@ Shift+drag   select text in a terminal
 
 In Projects: amber = needs you, thick blue ring = working, solid green = finished and not opened since,
 thin gray ring = idle (dashed: a background chat, with a center dot: runs outside CCC). ±3 = 3 changed files.
+Drag a repo, worktree or chat to move it among those next to it.
 ⋮ or right-click on a row: rename, new chat, pull request, stage, close, delete worktree.
 In Changes: click a line, or press Enter on it, to write a note for Claude (Esc: cancel).
 Closing the window keeps every chat running.'''
@@ -811,9 +812,10 @@ def fold_key(kind, what):
     return f'merged:{what}' if kind == 'merged' else f'main:{what}' if kind == 'tree' and main_checkout(what) == what else what
 
 
-def layout(repos, trees, finished, folded, show='all', text=''):
+def layout(repos, trees, finished, folded, show='all', text='', order=()):
     """The rows of the Projects list, top to bottom. A chat's status never moves it: repos and worktrees go by name,
-    master first, and chats by their start, so a new one comes last.
+    master first, and chats by their start, so a new one comes last. Those in order (repo and worktree folders, session
+    ids; see moved()) go before the others, as they are there.
     ('repo', main, chats)      a repo's head, over its chats, worktrees and merged worktrees
     ('tree', root, chats)      the head of a worktree with chats, or of the main checkout
     ('chat', s, root, under)   under = the kind of head it is listed under
@@ -821,29 +823,32 @@ def layout(repos, trees, finished, folded, show='all', text=''):
     ('merged', main, roots)    the merged worktrees without a chat, which start folded
     folded = the heads to fold, by fold_key(); 'merged:' + main unfolds that one. A repo that isn't in trees (a plain
     folder) has its chats right under its head."""
+    ranks = {what: i for i, what in enumerate(order)}
+
+    def rank(what):
+        return ranks.get(what, len(ranks))
+
     def by_name(root):
-        return os.path.basename(root).lower(), root
+        return rank(root), os.path.basename(root).lower(), root
     mains, rows = {}, []
     for root, ss in repos:
         mains.setdefault(main_checkout(root), {})[root] = sorted(
-            (s for s in ss if show in ('all', group_of(s)) and matches(root, s, text)), key=lambda s: (s.get('startedAt') or 0, s['pid']))
+            (s for s in ss if show in ('all', group_of(s)) and matches(root, s, text)), key=lambda s: (rank(s['sessionId']), s.get('startedAt') or 0, s['pid']))
     for main in sorted(mains, key=by_name):
         roots, under = mains[main], []
-        empty = sorted((path for path, branch in [(main, 'master'), *trees[main]] if show == 'all' and path not in roots
-                        and text.lower() in f'{path} {branch}'.lower()), key=by_name) if main in trees else []
-        if main in empty:
-            empty.remove(main)
-            under.append(('bare', main))
-        for root in sorted(roots, key=lambda root: (root != main, by_name(root))):
-            ss = roots[root]
-            if root == main and main not in trees:
+        empty = {path for path, branch in [(main, 'master'), *trees[main]] if show == 'all' and path not in roots
+                 and text.lower() in f'{path} {branch}'.lower()} if main in trees else set()
+        merged = sorted((path for path in empty if path in finished and path != main), key=by_name)
+        for root in sorted({*roots, *empty}.difference(merged), key=lambda root: (root != main, rank(root), root in empty, by_name(root))):
+            ss = roots.get(root)
+            if root in empty:
+                under.append(('bare', root))
+            elif root == main and main not in trees:
                 under += [('chat', s, root, 'repo') for s in ss]
             elif ss:
                 under.append(('tree', root, len(ss)))
                 if fold_key('tree', root) not in folded:
                     under += [('chat', s, root, 'tree') for s in ss]
-        merged = [path for path in empty if path in finished]
-        under += [('bare', path) for path in empty if path not in finished]
         if merged:
             under.append(('merged', main, merged))
             if text or f'merged:{main}' in folded:
@@ -851,6 +856,29 @@ def layout(repos, trees, finished, folded, show='all', text=''):
         if under:
             rows += [('repo', main, sum(map(len, roots.values()))), *([] if main in folded else under)]
     return rows
+
+
+def path_of(kind, what, *more):
+    """Where a row of layout() is: (repo,), (repo, worktree) or (repo, worktree, session id)."""
+    if kind == 'chat':
+        return main_checkout(more[0]), more[0], what['sessionId']
+    return (main_checkout(what), what) if kind in ('tree', 'bare') else (what,)
+
+
+def can_drop(path, target):
+    """Whether what is at path can take the place of target: only among its own kind, under the same head, and master stays first."""
+    n = len(path)
+    return len(target) == n and path[:-1] == target[:-1] and path != target and not (n == 2 and target[0] in (path[1], target[1]))
+
+
+def moved(order, siblings, what, target):
+    """order (see layout()) after what was dropped on target: it takes its place, and those between them move up or down.
+    siblings = the ones under the same head as listed now, these two included."""
+    # ponytail: what is gone is never pruned, so a chat resumed or a repo without chats for a while keeps its place
+    order = [*order, *(s for s in siblings if s not in order)]
+    order.remove(what)
+    order.insert(order.index(target) + (siblings.index(what) < siblings.index(target)), what)
+    return order
 
 
 def go_to(text, chats, commands):
@@ -2213,6 +2241,16 @@ class Window(Adw.ApplicationWindow):
         self.projects = Gtk.ListBox(css_classes=['navigation-sidebar'], activate_on_single_click=True)
         self.projects.connect('row-activated', lambda _, row: row.go())
         self.projects.set_sort_func(lambda a, b: a.pos - b.pos)
+        self.dragged = None  # the path of the row that is dragged, see path_of()
+        drag = Gtk.DragSource(actions=Gdk.DragAction.MOVE)
+        drag.connect('prepare', self.drag_row)
+        drag.connect('drag-end', lambda *_: self.drag_done())
+        drop = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.MOVE)
+        drop.connect('motion', lambda _, x, y: Gdk.DragAction.MOVE if self.drag_over(y) else Gdk.DragAction(0))
+        drop.connect('leave', lambda _: self.mark_drop(None))
+        drop.connect('drop', lambda _, value, x, y: self.drop_row(y))
+        self.projects.add_controller(drag)
+        self.projects.add_controller(drop)
         nothing = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin_top=28)
         self.nothing = Gtk.Label(css_classes=['ccc-sub'])
         self.show_all = Gtk.Button(label='Show all', halign=Gtk.Align.CENTER)
@@ -2771,7 +2809,7 @@ class Window(Adw.ApplicationWindow):
     def every_chat(self):
         """All chats in the order of Projects, whatever is filtered or folded: [(session, its worktree)]."""
         return [(what, more[0]) for kind, what, *more in
-                layout(self.repos, self.trees, self.finished, set()) if kind == 'chat']
+                layout(self.repos, self.trees, self.finished, set(), order=self.state.get('order', [])) if kind == 'chat']
 
     def next_waiting(self):
         waiting = [s for s, _ in self.every_chat() if s.get('status') == 'waiting']
@@ -3055,6 +3093,10 @@ class Window(Adw.ApplicationWindow):
         self.misses = 1 if missed else 0
         # one begun before another chat was opened doesn't know that chat's tmux session yet: the next one is due already
         if not missed and slot == self.current_slot():
+            # /clear gives a chat a new session id: it keeps its place
+            was = {s['pid']: s['sessionId'] for _, ss in self.repos for s in ss}
+            now = {was.get(s['pid']): s['sessionId'] for _, ss in repos for s in ss}
+            self.state['order'] = [now.get(what, what) for what in self.state.get('order', [])]
             self.repos = repos
             self.remember()
             self.notify_waiting()
@@ -3162,10 +3204,12 @@ class Window(Adw.ApplicationWindow):
         self.nothing.set_label('No chats match' if self.repos else 'No Claude chats running')
         self.show_all.set_visible(bool(self.repos))
         old, self.rows = self.rows, {}
-        for kind, what, *more in layout(self.repos, self.trees, self.finished, folded, self.state.get('show', 'all'), text):
+        for kind, what, *more in layout(self.repos, self.trees, self.finished, folded, self.state.get('show', 'all'), text,
+                                        self.state.get('order', [])):
             key = (what['pid'], what['sessionId']) if kind == 'chat' else (kind, what)
             row = self.rows[key] = old.pop(key, None) or (self.chat_row() if kind == 'chat' else self.head_row(kind, what))
-            row.pos = len(self.rows)
+            row.pos, row.path = len(self.rows), path_of(kind, what, *more)
+            row.fixed = kind == 'merged' or kind == 'bare' and what in self.finished or kind in ('tree', 'bare') and row.path[0] == what
             if kind == 'chat':
                 row.session, row.root = what, more[0]
                 face, fill = self.chat_face(*more, what), self.fill_chat
@@ -3185,6 +3229,51 @@ class Window(Adw.ApplicationWindow):
             self.order = list(self.rows)
         here = self.act and not self.on_board() and self.act['pid']
         self.projects.select_row(next((row for key, row in self.rows.items() if key[0] == here), None))
+
+    def drag_row(self, source, x, y):
+        row = self.projects.get_row_at_y(int(y))
+        if not row or row.fixed:
+            return None
+        self.dragged = row.path
+        source.set_icon(Gtk.WidgetPaintable.new(row), 0, 0)
+        return Gdk.ContentProvider.new_for_value(row.path[-1])
+
+    def drag_done(self):
+        self.dragged = None
+        self.mark_drop(None)
+
+    def siblings(self):
+        """All that is under the same head as what is dragged, as listed without a filter or folds."""
+        paths = [path_of(*row) for row in layout(self.repos, self.trees, self.finished, set(), order=self.state.get('order', []))]
+        return [path[-1] for path in paths if path == self.dragged or can_drop(self.dragged, path)]
+
+    def drag_over(self, y):
+        """Mark where the dragged row would go; returns what it would take the place of, None where it can't be dropped.
+        A repo or worktree can be dropped anywhere on another one, its chats too."""
+        row = self.projects.get_row_at_y(int(y)) if self.dragged else None
+        target = row and row.path[:len(self.dragged)]
+        siblings = self.siblings() if target and can_drop(self.dragged, target) else []
+        if self.dragged is None or self.dragged[-1] not in siblings or target[-1] not in siblings:
+            self.mark_drop(None)
+            return None
+        block = [r for r in self.rows.values() if r.path[:len(target)] == target]
+        down = siblings.index(self.dragged[-1]) < siblings.index(target[-1])
+        self.mark_drop(block[-1] if down else block[0], 'ccc-drop-below' if down else 'ccc-drop-above')
+        return target[-1]
+
+    def mark_drop(self, row, style=''):
+        for r in self.rows.values():
+            for c in ('ccc-drop-above', 'ccc-drop-below'):
+                (r.add_css_class if r is row and c == style else r.remove_css_class)(c)
+
+    def drop_row(self, y):
+        target = self.drag_over(y)
+        if target is None:
+            return False
+        self.state['order'] = moved(self.state.get('order', []), self.siblings(), self.dragged[-1], target)
+        self.drag_done()
+        self.draw_projects()
+        return True
 
     def head_row(self, kind, what):
         """A row that isn't a chat: see layout()."""
@@ -4005,6 +4094,8 @@ row.ccc-group.ccc-main:hover { background: alpha(@ccc_teal, 0.18); }
 .navigation-sidebar row.ccc-chat.ccc-waiting { background: alpha(#e2a63d, 0.1); }
 .navigation-sidebar row.ccc-chat.ccc-waiting:hover { background: alpha(#e2a63d, 0.16); }
 .navigation-sidebar row.ccc-chat.ccc-waiting:selected { background: alpha(#e2a63d, 0.2); }
+.navigation-sidebar row.ccc-drop-above { box-shadow: inset 0 2px @accent_bg_color; }
+.navigation-sidebar row.ccc-drop-below { box-shadow: inset 0 -2px @accent_bg_color; }
 .ccc-amber { color: @ccc_amber; }
 .ccc-blue { color: @ccc_blue; }
 .ccc-green { color: @ccc_green; }

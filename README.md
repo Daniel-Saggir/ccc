@@ -30,7 +30,8 @@ Open CCC from the app grid, or run `ccc-app`.
 
 - **Projects:** every chat under its repo and its worktree (or **master**, the repo's main folder, with its branch when that
   is another one). The list stays put: repos and worktrees go by name with master always first, a new chat comes last, and a chat
-  that starts to work or needs you only changes its color. Click a repo or worktree to fold it. Every git worktree of the repo is
+  that starts to work or needs you only changes its color. Drag a repo, a worktree or a chat to put it where you want it: a worktree stays in its repo,
+  a chat in its worktree, and master first. Click a repo or worktree to fold it. Every git worktree of the repo is
   listed; the dim ones have no chat: click one to start a chat in it. Search, or filter with All / Needs you / Working / Idle.
 - **Rows:** a chat's status dot, name, stage and how long ago its status changed. A worktree shows its PR's result
   (`✓` = CI passes, `CI ✗`, `merged`). Hover for the rest: status, changed files, folder, branch and PR.
