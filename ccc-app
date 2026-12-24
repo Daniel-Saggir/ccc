@@ -651,9 +651,19 @@ def git_error(r, default):
     return (lines or [default])[-1].removeprefix('fatal: ')
 
 
-def keep_worktree(root, branch, chats):
+def uncommitted(root):
+    """git's list of a worktree's uncommitted and untracked files, and its error or ''."""
+    exclude_links(root)  # worktrees made before link_ignored excluded its links
+    r = subprocess.run(['git', '-C', root, 'status', '--porcelain', '-unormal'], capture_output=True, text=True)  # whatever status.showUntrackedFiles says
+    return r.stdout, git_error(r, 'git status failed') if r.returncode else ''
+
+
+DIRTY = 'it has uncommitted or untracked files'
+
+
+def keep_worktree(root, branch, chats, lose=''):
     """Why a worktree may not be deleted now, else ''. Everything is read anew: Projects can be seconds behind.
-    branch, chats: what the confirmation was about."""
+    branch, chats: what the confirmation was about; lose: the uncommitted() files that may go with it."""
     def inside(path):
         return (os.path.realpath(path) + '/').startswith(os.path.realpath(root) + '/')
 
@@ -674,9 +684,8 @@ def keep_worktree(root, branch, chats):
         return f"it is on {f'branch {now}' if now else 'no branch'} now, not on {branch or 'none'}"
     if not now and not git('for-each-ref', '--contains', 'HEAD', '--count=1').stdout:
         return 'it has commits that are on no branch'
-    exclude_links(root)  # worktrees made before link_ignored excluded its links
-    r = git('status', '--porcelain', '-unormal')  # whatever status.showUntrackedFiles says
-    return git_error(r, 'git status failed') if r.returncode else 'it has uncommitted or untracked files' if r.stdout.strip() else ''
+    files, error = uncommitted(root)
+    return error or (DIRTY if files and files != lose else '')
 
 
 def branch_may_go(head, pr, remotes):
@@ -2884,7 +2893,8 @@ class Window(Adw.ApplicationWindow):
         dialog.present(self)
 
     def delete_worktrees(self, roots):
-        """Close the worktrees' chats, then remove them; one with uncommitted or untracked files is skipped."""
+        """Close the worktrees' chats, then remove them. One with uncommitted or untracked files is skipped; when it is the
+        only one, a second question shows them and can delete it all the same."""
         chats = dict(self.repos)
         plan = [(root, self.branches.get(root, ''), chats.get(root, [])) for root in roots]
         count = sum(len(ss) for _, _, ss in plan)
@@ -2892,7 +2902,8 @@ class Window(Adw.ApplicationWindow):
         drop = Gtk.CheckButton(label='Also delete the branch' + ('es' if len(roots) > 1 else ''))
         dialog = Adw.AlertDialog(heading=f'Delete worktree {names}?' if len(roots) == 1 else f'Delete {len(roots)} merged worktrees?',
                                  body=('' if len(roots) == 1 else names + '\n\n') +
-                                      f'Closes {count} chat(s). A worktree with uncommitted or untracked files is skipped.',
+                                      f'Closes {count} chat(s). ' + ('You are asked again if it has uncommitted files.' if len(roots) == 1 else
+                                                                      'A worktree with uncommitted or untracked files is skipped.'),
                                  extra_child=drop)
         dialog.add_response('cancel', 'Cancel')
         dialog.add_response('delete', 'Delete')
@@ -2904,6 +2915,9 @@ class Window(Adw.ApplicationWindow):
                 return
             # checked before closing the chats, so a skipped worktree keeps its chats running
             kept = {root: keep_worktree(root, branch, ss) for root, branch, ss in plan}
+            if len(plan) == 1 and kept[roots[0]] == DIRTY:
+                self.delete_dirty(*plan[0], drop.get_active())
+                return
             going = [(root, branch, ss) for root, branch, ss in plan if not kept[root]]
             notes = [f'Kept {os.path.basename(root)}: {why}' for root, why in kept.items() if why]
             for s in (s for _, _, ss in going for s in ss):
@@ -2915,15 +2929,41 @@ class Window(Adw.ApplicationWindow):
         dialog.connect('response', done)
         dialog.present(self)
 
-    def remove_worktrees(self, plan, drop_branches, notes):
+    def delete_dirty(self, root, branch, chats, drop_branch):
+        """Ask before a worktree's uncommitted files are lost with it."""
+        lose = uncommitted(root)[0]
+        files = [line[3:] for line in lose.splitlines()]  # without git's two letters
+        dialog = Adw.AlertDialog(heading=f'{os.path.basename(root)} has uncommitted files',
+                                 body='Deleting the worktree loses these changes for good:\n\n' + '\n'.join(files[:12]) +
+                                      (f'\n… and {len(files) - 12} more' if len(files) > 12 else ''))
+        dialog.add_response('cancel', 'Keep it')
+        dialog.add_response('delete', 'Delete anyway')
+        dialog.set_response_appearance('delete', Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_default_response('cancel')
+        dialog.set_close_response('cancel')
+
+        def done(_, response):
+            if response != 'delete':
+                return
+            why = keep_worktree(root, branch, chats, lose)
+            if why:
+                self.deleted(0, [f'Kept {os.path.basename(root)}: {why}'])
+                return
+            for s in chats:
+                self.do_close(s)
+            GLib.timeout_add(2000, self.remove_worktrees, [(root, branch, chats)], drop_branch, [], lose)
+        dialog.connect('response', done)
+        dialog.present(self)
+
+    def remove_worktrees(self, plan, drop_branches, notes, lose=''):
         count = 0
         for root, branch, chats in plan:
-            main, why = main_checkout(root), keep_worktree(root, branch, chats)  # again: seconds have passed
+            main, why = main_checkout(root), keep_worktree(root, branch, chats, lose)  # again: seconds have passed
             if not why:
                 # Claude Code locks the worktrees it makes; unlocking is safe, `remove` without --force keeps a dirty tree
                 subprocess.run(['git', '-C', main, 'worktree', 'unlock', root], capture_output=True)
                 if os.path.isdir(root):
-                    r = subprocess.run(['git', '-C', main, 'worktree', 'remove', root], capture_output=True, text=True)
+                    r = subprocess.run(['git', '-C', main, 'worktree', 'remove', *(['--force'] if lose else []), root], capture_output=True, text=True)
                     why = git_error(r, 'git worktree remove failed') if r.returncode else ''
             if why:
                 notes.append(f'Kept {os.path.basename(root)}: {why}')
@@ -4089,7 +4129,7 @@ splitbutton.ccc-new > button:hover, splitbutton.ccc-new > menubutton > button:ho
 .navigation-sidebar { background: none; }
 .ccc-chip { padding: 0 5px; min-height: 26px; min-width: 0; font-size: 0.84em; font-weight: normal; border-radius: 7px; }
 .ccc-chip:checked { background: alpha(currentColor, 0.1); }
-row.ccc-group { padding: 0 8px; min-height: 30px; }
+row.ccc-group { padding: 0 8px; min-height: 36px; }
 row.ccc-group image { opacity: 0.55; }
 row.ccc-repo { margin-top: 14px; }
 row.ccc-group .title-4 { font-size: 1em; font-weight: 700; }
@@ -4100,7 +4140,7 @@ row.ccc-bare .body { font-size: 0.92em; }
 row.ccc-group.ccc-main { background: alpha(@ccc_teal, 0.1); border-radius: 7px; }
 row.ccc-group image.ccc-master { opacity: 1; }
 row.ccc-group.ccc-main:hover { background: alpha(@ccc_teal, 0.18); }
-.navigation-sidebar row.ccc-chat { padding: 0 8px 0 10px; min-height: 32px; border-radius: 7px; }
+.navigation-sidebar row.ccc-chat { padding: 0 8px 0 10px; min-height: 38px; border-radius: 7px; }
 .navigation-sidebar row.ccc-chat:selected { background: alpha(currentColor, 0.12); }
 .navigation-sidebar row.ccc-chat.ccc-waiting { background: alpha(#e2a63d, 0.1); }
 .navigation-sidebar row.ccc-chat.ccc-waiting:hover { background: alpha(#e2a63d, 0.16); }
@@ -4113,9 +4153,9 @@ row.ccc-group.ccc-main:hover { background: alpha(@ccc_teal, 0.18); }
 .ccc-sub { opacity: 0.75; }
 /* a row's buttons: there for the keyboard, seen on hover, focus and while its menu is open; a card's ⋮ too when it's selected */
 .ccc-tools { background: @ccc_raised; border-radius: 7px; padding: 0 2px; box-shadow: 0 0 0 1px @ccc_line; }
-.ccc-tools button { min-width: 26px; min-height: 24px; padding: 0; border-radius: 6px; }
-row.ccc-group .ccc-tools image { opacity: 1; -gtk-icon-size: 14px; }
-.ccc-tools image { -gtk-icon-size: 14px; }
+.ccc-tools button, .ccc-tools .ccc-more > button { min-width: 32px; min-height: 30px; padding: 0; border-radius: 6px; }
+row.ccc-group .ccc-tools image { opacity: 1; }
+.ccc-tools image { -gtk-icon-size: 18px; }
 .ccc-tools button.error { color: @error_color; }
 .ccc-tools, flowboxchild.ccc-chat .ccc-more { opacity: 0; }
 .ccc-chat:hover .ccc-tools, .ccc-chat:focus-within .ccc-tools, .ccc-chat.ccc-open .ccc-tools,
