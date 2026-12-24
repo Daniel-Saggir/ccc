@@ -289,6 +289,26 @@ def test_branch_may_go():
     assert not ccc.branch_may_go('', merged, 'refs/remotes/origin/main')    # no such branch
 
 
+def test_older_pr():
+    with tempfile.TemporaryDirectory() as d:
+        def git(*args, at=1000):
+            env = {**os.environ, 'GIT_COMMITTER_DATE': f'@{at} +0000'}
+            return subprocess.run(['git', '-c', 'user.name=T', '-c', 'user.email=t@example.invalid', '-C', d, *args], check=True,
+                                  capture_output=True, text=True, env=env).stdout.strip()
+        git('init', '-q', '-b', 'main')
+        git('commit', '-q', '--allow-empty', '-m', 'one')
+        git('branch', 'work', at=2000)
+        head = git('rev-parse', 'work')
+        assert ccc.older_pr(d, 'work', 1500, 'other')           # merged before this branch was made
+        assert not ccc.older_pr(d, 'work', 2500, 'other')       # merged since
+        assert not ccc.older_pr(d, 'work', 1500, head)          # the merged branch, checked out again
+        git('checkout', '-q', 'work')
+        git('commit', '-q', '--allow-empty', '-m', 'two', at=3000)
+        assert ccc.older_pr(d, 'work', 1500, 'other') and not ccc.older_pr(d, 'work', 2500, 'other')
+        git('reflog', 'delete', 'work@{1}')                     # when it was made isn't known any more
+        assert not ccc.older_pr(d, 'work', 1500, 'other')
+
+
 def test_deleting_keeps_commits():
     """keep_worktree and drop_branch on a real repo."""
     load, tmux = ccc.load, ccc.tmux

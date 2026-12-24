@@ -608,13 +608,25 @@ def pr_of(root, branch):
     return pr
 
 
+def older_pr(root, branch, closed, head):
+    """Whether a PR that was closed or merged at closed (unix time), ending at commit head, is of an earlier branch with
+    the same name: this one was made after that, and isn't that PR's branch checked out again."""
+    def git(*args):
+        return subprocess.run(['git', '-C', root, *args], capture_output=True, text=True).stdout.strip()
+    first = git('reflog', 'show', '--date=unix', '--format=%gd %gs', f'refs/heads/{branch}', '--').rpartition('\n')[2]
+    made = re.search(r'@\{(\d+)\} branch: Created', first)  # git drops old entries: then it isn't known when
+    return bool(made) and int(made[1]) > closed and git('rev-parse', f'refs/heads/{branch}') != head
+
+
 def ask_pr(root, branch):
     pr = None
     try:
-        r = subprocess.run(['gh', 'pr', 'view', branch, '--json', 'state,isDraft,url,baseRefName,headRefOid,statusCheckRollup'], cwd=root,
+        r = subprocess.run(['gh', 'pr', 'view', branch, '--json', 'state,isDraft,url,closedAt,baseRefName,headRefOid,statusCheckRollup'], cwd=root,
                            capture_output=True, text=True, timeout=20)
         data = json.loads(r.stdout) if r.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired, ValueError):
+        data = None
+    if data and data['state'] != 'OPEN' and older_pr(root, branch, GLib.DateTime.new_from_iso8601(data['closedAt'], None).to_unix(), data['headRefOid']):
         data = None
     if data:
         # a check run has status + conclusion, a commit status only a state
@@ -2996,6 +3008,7 @@ class Window(Adw.ApplicationWindow):
             count += 1
             subprocess.run(['git', '-C', main, 'worktree', 'prune'], capture_output=True)
             why = drop_branch(main, branch, _prs.get((root, branch), (0, None))[1]) if drop_branches and branch else ''
+            _prs.pop((root, branch), None)  # a new worktree with this name asks anew
             if why:
                 notes.append(why)
         self.deleted(count, notes)
