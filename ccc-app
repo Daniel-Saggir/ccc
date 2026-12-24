@@ -1540,14 +1540,12 @@ class NewChat(Adw.Dialog):
         self.repos = Gtk.DropDown(hexpand=True, enable_search=True, search_match_mode=Gtk.StringFilterMatchMode.SUBSTRING,
                                   expression=Gtk.PropertyExpression.new(Gtk.StringObject, None, 'string'))
         self.picked = self.repos.connect('notify::selected', lambda *_: self.pick_repo(self.choices[self.repos.get_selected()][0]))
-        self.list_repos()
-        add = Gtk.Button(label='Add repo…', tooltip_text='Choose a folder that is not in the list')
-        add.connect('clicked', lambda *_: win.pick_folder(self.add_repo))
-        line = Gtk.Box(spacing=6)
-        line.append(self.repos)
-        line.append(add)
+        self.choices = repo_choices({self.home, *(main_checkout(root) for root, _ in win.repos)}, win.state.get('added', []))
+        with self.repos.handler_block(self.picked):  # a new list first selects its first repo
+            self.repos.set_model(Gtk.StringList.new([name for _, name in self.choices]))
+            self.repos.set_selected([root for root, _ in self.choices].index(self.repo))
         box.append(label('Repo', margin_top=8, mnemonic_widget=self.repos))
-        box.append(line)
+        box.append(self.repos)
         # where the chat works: master, a worktree there is, or a new one
         self.where_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         self.where_box.append(label('Where should it work?', margin_top=8))
@@ -1603,16 +1601,6 @@ class NewChat(Adw.Dialog):
         self.add_controller(keys)
         self.sync()
 
-    def list_repos(self, repo=None):
-        """Fill the list of repos and choose repo, else the one chosen already."""
-        chosen = repo or self.repo
-        self.choices = repo_choices({self.home, *(main_checkout(root) for root, _ in self.win.repos)}, self.win.state.get('added', []))
-        with self.repos.handler_block(self.picked):  # a new list first selects its first repo
-            self.repos.set_model(Gtk.StringList.new([name for _, name in self.choices]))
-            self.repos.set_selected([root for root, _ in self.choices].index(chosen))
-        if repo:
-            self.pick_repo(repo)
-
     def list_trees(self):
         """Fill the list of the repo's worktrees; a plain folder has none, and can't have a new one."""
         git = os.path.isdir(os.path.join(self.repo, '.git'))
@@ -1632,9 +1620,6 @@ class NewChat(Adw.Dialog):
         branch = _heads.get(self.repo) if git else ''
         self.about['main'].set_label(f"The repo's main folder{f', now on branch {branch}' if branch else ''}. Its chats share the same files.")
         self.about['old'].set_label('Continue in one you already have.')
-
-    def add_repo(self, folder):
-        self.list_repos(main_checkout(repo_root(folder)))
 
     def pick_repo(self, repo):
         if repo != self.repo and self.where == 'old':
@@ -2121,7 +2106,7 @@ class Window(Adw.ApplicationWindow):
                     ('Show or hide the board', '<Alt>0', lambda: self.flip(self.btn_board)),
                     ('New chat…', '<Alt>n', self.new_dialog), ('New worktree…', '', lambda: self.new_dialog(where='tree')),
                     ('New chat in master…', '', lambda: self.name_chat(main_checkout(repo_root(self.current_cwd())))),
-                    ('Add a repo…', '', lambda: self.pick_folder(self.new_dialog)), ('Resume a past chat', '<Alt>o', self.resume_chat),
+                    ('Add a repo…', '', self.pick_folder), ('Resume a past chat', '<Alt>o', self.resume_chat),
                     ('Rename this chat…', '<Alt>r', self.rename), ('Copy to a new chat…', '', self.copy_chat), ('Close this chat…', '<Alt>x', self.close_chat),
                     ('Show the plan', '<Alt>p', self.show_plan), ('Open in VS Code', '<Alt>e', self.open_code), ('Links and files…', '<Alt>l', self.show_links),
                     ('Show or hide the terminal', '<Alt>j', lambda: self.toggle_term(True)),
@@ -2785,8 +2770,8 @@ class Window(Adw.ApplicationWindow):
     def resume_chat(self):
         self.new_chat(args='--resume')
 
-    def pick_folder(self, then):
-        """Add a repo (or a plain folder) to those a new chat can start in: then(the folder picked)."""
+    def pick_folder(self):
+        """Add a repo (or a plain folder) to those a new chat can start in, and open the New chat window on it."""
         def done(dialog, result):
             try:
                 folder = dialog.select_folder_finish(result).get_path()
@@ -2797,7 +2782,7 @@ class Window(Adw.ApplicationWindow):
             root, added = main_checkout(repo_root(folder)), self.state.setdefault('added', [])
             if root not in added:
                 added.append(root)
-            then(folder)
+            self.new_dialog(folder)
         dialog = Gtk.FileDialog(title='Add a repo', accept_label='Add', initial_folder=Gio.File.new_for_path(DOCS))
         dialog.select_folder(self, None, done)
 

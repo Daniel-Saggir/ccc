@@ -43,8 +43,8 @@ Open CCC from the app grid, or run `ccc-app`.
 - **Status:** an amber dot marks a chat that needs you, a thick blue ring one that is working, a solid green
   dot one that finished and that you haven't opened since, and a thin gray ring an idle one (dashed: a
   background chat; with a center dot: a chat running outside CCC).
-- **New chat**, at the bottom of Projects: pick the repo (those with chats come first, then every repo in your Documents folder; *Add repo…*
-  adds one from anywhere else) and where the chat works: in master, in a worktree you already
+- **New chat**, at the bottom of Projects: pick the repo (those with chats come first, then every repo in your Documents folder; *Add a repo…*,
+  in the arrow menu of the button, adds one from anywhere else) and where the chat works: in master, in a worktree you already
   have, or in a new worktree, a name (empty = none) and, if you like, a first message. Started from a worktree or master in Projects,
   it only asks for the name. Alt+R or ⋮ renames a chat.
 - **Copy to a new chat:** ⋮ on a chat starts a new one in the same folder that begins with the whole conversation so far;
