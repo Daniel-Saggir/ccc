@@ -42,7 +42,7 @@ STAGES = {'local': 'Local', 'qa': 'QA', 'review': 'Review', 'prod': 'Prod'}  # c
 HELP = '''Alt+↑ / Alt+↓   previous / next chat shown in Projects
 Alt+0   switch between the chat and the board, a preview of every chat
 Alt+W   next chat that needs you
-Alt+N   new chat (any repo; current folder, master or new worktree)
+Alt+N   new chat (any repo; in master, a worktree or a new worktree)
 Alt+O   resume a past chat
 Alt+X   close the chat
 Alt+R   rename the chat
@@ -1528,12 +1528,13 @@ class PlanView(Adw.Dialog):
 
 class NewChat(Adw.Dialog):
     """Start a chat: which repo, where in it, its name and a first message.
-    where = the place chosen at first: 'here' (the folder cwd), 'main' (the repo's main checkout) or 'tree' (a new worktree)."""
+    where = the place chosen at first: 'here' (the worktree or master that cwd is in) or 'tree' (a new worktree)."""
 
     def __init__(self, win, cwd, where):
         super().__init__(title='New chat', content_width=500)
-        self.win, self.cwd, self.home = win, cwd, main_checkout(repo_root(cwd))
-        self.repo, self.where = self.home, where
+        self.win, self.tree = win, repo_root(cwd)  # tree = the existing worktree chosen
+        self.home = main_checkout(self.tree)
+        self.repo, self.where = self.home, 'tree' if where == 'tree' else 'main' if self.tree == self.home else 'old'
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_start=20, margin_end=20, margin_top=20)
         box.append(label('New chat', 'title-3'))
         self.repos = Gtk.DropDown(hexpand=True, enable_search=True, search_match_mode=Gtk.StringFilterMatchMode.SUBSTRING,
@@ -1547,8 +1548,25 @@ class NewChat(Adw.Dialog):
         line.append(add)
         box.append(label('Repo', margin_top=8, mnemonic_widget=self.repos))
         box.append(line)
-        self.places = self.pills(box, 'Where it works', [('here', 'Current folder', None), ('main', 'master', None),
-                                                         ('tree', 'New worktree', None)], self.pick_place)
+        # where the chat works: master, a worktree there is, or a new one
+        self.where_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.where_box.append(label('Where should it work?', margin_top=8))
+        self.places, self.about = {}, {}
+        for value, title in (('main', 'In master'), ('old', 'In an existing worktree'), ('tree', 'In a new worktree')):
+            words = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1, hexpand=True)
+            self.about[value] = label('', 'caption', 'ccc-sub', wrap=True)
+            words.append(label(title, 'heading'))
+            words.append(self.about[value])
+            button = self.places[value] = Gtk.CheckButton(child=words, group=self.places.get('main'), css_classes=['ccc-place'])
+            button.connect('toggled', lambda button, value=value: button.get_active() and value != self.where and self.pick_place(value))
+            self.where_box.append(button)
+        self.about['tree'].set_label('Its own copy of the files, on its own branch. Other chats are not affected.')
+        self.tree_list = Gtk.DropDown(enable_search=True, search_match_mode=Gtk.StringFilterMatchMode.SUBSTRING, tooltip_text='The worktree',
+                                      expression=Gtk.PropertyExpression.new(Gtk.StringObject, None, 'string'))
+        self.tree_picked = self.tree_list.connect('notify::selected', lambda *_: self.pick_tree(self.trees[self.tree_list.get_selected()][0]))
+        self.where_box.insert_child_after(self.tree_list, self.places['old'])
+        box.append(self.where_box)
+        self.list_trees()
         self.path = label('', 'caption', 'ccc-sub', ellipsize=Pango.EllipsizeMode.START)
         box.append(self.path)
         self.name = Gtk.Entry(activates_default=True)
@@ -1585,34 +1603,48 @@ class NewChat(Adw.Dialog):
         self.add_controller(keys)
         self.sync()
 
-    def pills(self, box, title, choices, pick):
-        """A titled row of choices, one of them pressed: {value: button}."""
-        box.append(label(title, margin_top=8))
-        flow = Gtk.FlowBox(css_classes=['ccc-pills'], selection_mode=Gtk.SelectionMode.NONE, column_spacing=6, row_spacing=6, max_children_per_line=4,
-                           halign=Gtk.Align.START)
-        buttons = {}
-        for value, text, tip in choices:
-            buttons[value] = Gtk.ToggleButton(child=Gtk.Label(label=text, ellipsize=Pango.EllipsizeMode.END), tooltip_text=tip)
-            buttons[value].connect('clicked', lambda _, value=value: pick(value))
-            flow.append(buttons[value])
-            buttons[value].get_parent().set_focusable(False)  # the button takes the focus, not its cell too
-        box.append(flow)
-        return buttons
-
-    def list_repos(self):
-        """Fill the list of repos, with self.repo chosen."""
+    def list_repos(self, repo=None):
+        """Fill the list of repos and choose repo, else the one chosen already."""
+        chosen = repo or self.repo
         self.choices = repo_choices({self.home, *(main_checkout(root) for root, _ in self.win.repos)}, self.win.state.get('added', []))
         with self.repos.handler_block(self.picked):  # a new list first selects its first repo
             self.repos.set_model(Gtk.StringList.new([name for _, name in self.choices]))
-            self.repos.set_selected([root for root, _ in self.choices].index(self.repo))
+            self.repos.set_selected([root for root, _ in self.choices].index(chosen))
+        if repo:
+            self.pick_repo(repo)
+
+    def list_trees(self):
+        """Fill the list of the repo's worktrees; a plain folder has none, and can't have a new one."""
+        git = os.path.isdir(os.path.join(self.repo, '.git'))
+        self.trees = sorted(worktrees(self.repo), key=lambda tree: shown(tree[0]).lower()) if git else []
+        paths = [path for path, _ in self.trees]
+        if self.trees and self.tree not in paths:
+            self.tree = paths[0]
+        with self.tree_list.handler_block(self.tree_picked):
+            self.tree_list.set_model(Gtk.StringList.new([shown(path) + (f'  ({branch})' if branch not in ('', os.path.basename(path)) else '')
+                                                         for path, branch in self.trees]))
+            if self.trees:
+                self.tree_list.set_selected(paths.index(self.tree))
+        self.where_box.set_visible(git)
+        self.places['old'].set_visible(bool(self.trees))
+        if not git or self.where == 'old' and not self.trees:
+            self.where = 'main'
+        branch = _heads.get(self.repo) if git else ''
+        self.about['main'].set_label(f"The repo's main folder{f', now on branch {branch}' if branch else ''}. Its chats share the same files.")
+        self.about['old'].set_label('Continue in one you already have.')
 
     def add_repo(self, folder):
-        self.repo = main_checkout(repo_root(folder))
-        self.list_repos()
-        self.sync()
+        self.list_repos(main_checkout(repo_root(folder)))
 
     def pick_repo(self, repo):
+        if repo != self.repo and self.where == 'old':
+            self.where = 'main'  # not some worktree of the other repo
         self.repo = repo
+        self.list_trees()
+        self.sync()
+
+    def pick_tree(self, tree):
+        self.tree = tree
         self.sync()
 
     def pick_place(self, where):
@@ -1625,18 +1657,14 @@ class NewChat(Adw.Dialog):
 
     def sync(self):
         """Show the choices made, and what follows from them."""
-        self.places['here'].set_sensitive(self.repo == self.home)
-        self.places['tree'].set_sensitive(os.path.isdir(os.path.join(self.repo, '.git')))  # a plain folder has no worktrees
-        if not self.places[self.where].get_sensitive():
-            self.where = 'main'
-        for value, button in self.places.items():
-            button.set_active(value == self.where)
+        self.places[self.where].set_active(True)
+        self.tree_list.set_visible(self.where == 'old')
         tree, name = self.where == 'tree', self.name.get_text().strip()
         named = name or ('wt-xxxxxx' if tree else '')  # as long as the random name
-        path = {'here': self.cwd, 'main': self.repo, 'tree': f'{self.repo}/.claude/worktrees/{named}'}[self.where]
+        path = {'old': self.tree, 'main': self.repo, 'tree': f'{self.repo}/.claude/worktrees/{named}'}[self.where]
         self.path.set_label((path if name or not tree else os.path.dirname(path) + '/…').replace(HOME, '~', 1))
-        self.name_label.set_label('Name (also the branch)' if tree else 'Name')
-        self.name.set_placeholder_text('New or existing branch (empty: a random name)' if tree else 'Empty: none')
+        self.name_label.set_label('Name of the worktree and its branch' if tree else 'Name of the chat (optional)')
+        self.name.set_placeholder_text('Empty: a random name' if tree else '')
         over = bytes_over(path, self.command(named))
         self.fail(f'The first message is about {over} characters too long. Shorten it, or paste it into the chat once it has started.'
                   if over else '')
@@ -1650,7 +1678,7 @@ class NewChat(Adw.Dialog):
             return
         name = self.name.get_text().strip()
         if self.where != 'tree':
-            self.done(self.cwd if self.where == 'here' else self.repo, name)
+            self.done(self.tree if self.where == 'old' else self.repo, name)
             return
         name, repo = name or 'wt-' + uuid.uuid4().hex[:6], self.repo
         self.busy(True)
@@ -3320,7 +3348,7 @@ class Window(Adw.ApplicationWindow):
         if master:
             row.add_css_class('ccc-main')
         if kind in ('tree', 'bare', 'merged'):
-            box.set_margin_start(16)
+            box.set_margin_start(8)
         if kind == 'bare':
             row.go = lambda: self.name_chat(what)
             box.append(Gtk.Image(icon_name='list-add-symbolic', css_classes=['ccc-sub']))
@@ -3438,7 +3466,7 @@ class Window(Adw.ApplicationWindow):
                 ci_chip(pr) if card else None, f'±{files}' if card and files else '', stage, under == 'tree', tip)
 
     def fill_chat(self, row, lamp, name, age, status, ci, files, stage, inset, tip):
-        row.get_child().set_margin_start(28 if inset else 0)
+        (row.add_css_class if inset else row.remove_css_class)('ccc-inset')
         row.tags.set_visible(bool(status or ci or files))  # not on a card, which has them elsewhere
         row.tip.set_tooltip_text(tip)  # which turns it on
         row.tip.set_has_tooltip(not row.more.get_active())
@@ -4131,16 +4159,20 @@ splitbutton.ccc-new > button:hover, splitbutton.ccc-new > menubutton > button:ho
 .ccc-chip:checked { background: alpha(currentColor, 0.1); }
 row.ccc-group { padding: 0 8px; min-height: 36px; }
 row.ccc-group image { opacity: 0.55; }
-row.ccc-repo { margin-top: 14px; }
-row.ccc-group .title-4 { font-size: 1em; font-weight: 700; }
-row.ccc-tree .heading { font-size: 0.92em; font-weight: 500; }
-row.ccc-tree:not(.ccc-main) .heading, row.ccc-bare .body { opacity: 0.8; }
+row.ccc-repo { margin-top: 16px; }
+row.ccc-group .title-4 { font-size: 1.12em; font-weight: 800; }
+row.ccc-tree .heading { font-weight: 600; }
+/* a worktree is a band, its chats hang from a line under its arrow */
+row.ccc-group.ccc-tree { background: alpha(currentColor, 0.06); border-radius: 7px; margin-top: 6px; }
+row.ccc-group.ccc-tree:hover { background: alpha(currentColor, 0.1); }
+row.ccc-bare .body { opacity: 0.8; }
 row.ccc-bare .body { font-size: 0.92em; }
 .ccc-master { color: @ccc_teal; }
 row.ccc-group.ccc-main { background: alpha(@ccc_teal, 0.1); border-radius: 7px; }
 row.ccc-group image.ccc-master { opacity: 1; }
 row.ccc-group.ccc-main:hover { background: alpha(@ccc_teal, 0.18); }
 .navigation-sidebar row.ccc-chat { padding: 0 8px 0 10px; min-height: 38px; border-radius: 7px; }
+.navigation-sidebar row.ccc-chat.ccc-inset { margin-left: 29px; padding-left: 26px; border-left: 2px solid alpha(currentColor, 0.18); border-radius: 0 7px 7px 0; }
 .navigation-sidebar row.ccc-chat:selected { background: alpha(currentColor, 0.12); }
 .navigation-sidebar row.ccc-chat.ccc-waiting { background: alpha(#e2a63d, 0.1); }
 .navigation-sidebar row.ccc-chat.ccc-waiting:hover { background: alpha(#e2a63d, 0.16); }
@@ -4235,11 +4267,11 @@ button.ccc-more, .ccc-more > button { min-width: 24px; min-height: 24px; padding
 floating-sheet > sheet, bottom-sheet > sheet { background: @dialog_bg_color; }
 .ccc-message { border-radius: 9px; background: alpha(currentColor, 0.08); }
 .ccc-message textview, .ccc-message text { background: transparent; }
+.ccc-place { padding: 8px 12px; border-radius: 9px; box-shadow: inset 0 0 0 1px alpha(currentColor, 0.16); }
+.ccc-place > check { margin-right: 10px; }
+.ccc-place:hover { background: alpha(currentColor, 0.05); }
+.ccc-place:checked { background: alpha(@accent_bg_color, 0.12); box-shadow: inset 0 0 0 1.5px @accent_bg_color; }
 .ccc-message:focus-within { box-shadow: inset 0 0 0 2px alpha(@accent_color, 0.5); }
-.ccc-pills flowboxchild { padding: 0; }
-.ccc-pills button { font-weight: 500; min-height: 30px; padding: 0 14px; background: none; box-shadow: inset 0 0 0 1px alpha(currentColor, 0.16); }
-.ccc-pills button:hover { background: alpha(currentColor, 0.06); }
-.ccc-pills button:checked { background: alpha(currentColor, 0.12); box-shadow: inset 0 0 0 1.5px alpha(currentColor, 0.7); }
 .ccc-goto { padding: 0 10px; min-height: 34px; border-radius: 7px; }
 .ccc-shared { min-height: 46px; }
 .ccc-star { color: @ccc_amber; }
