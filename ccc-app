@@ -3320,7 +3320,7 @@ class Window(Adw.ApplicationWindow):
         if master:
             row.add_css_class('ccc-main')
         if kind in ('tree', 'bare', 'merged'):
-            box.set_margin_start(16)
+            box.set_margin_start(8)
         if kind == 'bare':
             row.go = lambda: self.name_chat(what)
             box.append(Gtk.Image(icon_name='list-add-symbolic', css_classes=['ccc-sub']))
@@ -3438,7 +3438,7 @@ class Window(Adw.ApplicationWindow):
                 ci_chip(pr) if card else None, f'±{files}' if card and files else '', stage, under == 'tree', tip)
 
     def fill_chat(self, row, lamp, name, age, status, ci, files, stage, inset, tip):
-        row.get_child().set_margin_start(28 if inset else 0)
+        (row.add_css_class if inset else row.remove_css_class)('ccc-inset')
         row.tags.set_visible(bool(status or ci or files))  # not on a card, which has them elsewhere
         row.tip.set_tooltip_text(tip)  # which turns it on
         row.tip.set_has_tooltip(not row.more.get_active())
@@ -4131,16 +4131,20 @@ splitbutton.ccc-new > button:hover, splitbutton.ccc-new > menubutton > button:ho
 .ccc-chip:checked { background: alpha(currentColor, 0.1); }
 row.ccc-group { padding: 0 8px; min-height: 36px; }
 row.ccc-group image { opacity: 0.55; }
-row.ccc-repo { margin-top: 14px; }
-row.ccc-group .title-4 { font-size: 1em; font-weight: 700; }
-row.ccc-tree .heading { font-size: 0.92em; font-weight: 500; }
-row.ccc-tree:not(.ccc-main) .heading, row.ccc-bare .body { opacity: 0.8; }
+row.ccc-repo { margin-top: 16px; }
+row.ccc-group .title-4 { font-size: 1.12em; font-weight: 800; }
+row.ccc-tree .heading { font-weight: 600; }
+/* a worktree is a band, its chats hang from a line under its arrow */
+row.ccc-group.ccc-tree { background: alpha(currentColor, 0.06); border-radius: 7px; margin-top: 6px; }
+row.ccc-group.ccc-tree:hover { background: alpha(currentColor, 0.1); }
+row.ccc-bare .body { opacity: 0.8; }
 row.ccc-bare .body { font-size: 0.92em; }
 .ccc-master { color: @ccc_teal; }
 row.ccc-group.ccc-main { background: alpha(@ccc_teal, 0.1); border-radius: 7px; }
 row.ccc-group image.ccc-master { opacity: 1; }
 row.ccc-group.ccc-main:hover { background: alpha(@ccc_teal, 0.18); }
 .navigation-sidebar row.ccc-chat { padding: 0 8px 0 10px; min-height: 38px; border-radius: 7px; }
+.navigation-sidebar row.ccc-chat.ccc-inset { margin-left: 29px; padding-left: 26px; border-left: 2px solid alpha(currentColor, 0.18); border-radius: 0 7px 7px 0; }
 .navigation-sidebar row.ccc-chat:selected { background: alpha(currentColor, 0.12); }
 .navigation-sidebar row.ccc-chat.ccc-waiting { background: alpha(#e2a63d, 0.1); }
 .navigation-sidebar row.ccc-chat.ccc-waiting:hover { background: alpha(#e2a63d, 0.16); }
