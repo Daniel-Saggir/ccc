@@ -2259,8 +2259,10 @@ class Window(Adw.ApplicationWindow):
         left_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.filter = Gtk.SearchEntry(placeholder_text='Filter chats', hexpand=True)
         self.filter.connect('search-changed', lambda *_: self.draw_projects())
-        find = Gtk.Box(margin_start=8, margin_end=8, margin_top=12)
+        find = Gtk.Box(spacing=4, margin_start=8, margin_end=8, margin_top=12)
         find.append(self.filter)
+        self.btn_fold = flat_button('ccc-fold-symbolic', 'Collapse all', self.fold_all)
+        find.append(self.btn_fold)
         left_body.append(find)
         chips = Gtk.Box(spacing=2, margin_start=8, margin_end=8, margin_top=6, margin_bottom=2)
         left_body.append(chips)
@@ -2379,6 +2381,7 @@ class Window(Adw.ApplicationWindow):
         self.outer.set_position(self.state.get('left', 280))
         self.set_content(self.outer)
 
+        self.connect('notify::focus-visible', lambda *_: [row.show_tools() for row in self.rows.values() if row.more])
         self.connect('close-request', lambda *_: self.finish_note(redraw=False) or self.save())  # a note still being written stays
         self.handles, self.handles_at, self.corner = [], 0.0, None
         drag = Gtk.GestureDrag(propagation_phase=Gtk.PropagationPhase.CAPTURE)
@@ -3240,6 +3243,20 @@ class Window(Adw.ApplicationWindow):
         self.state['collapsed'] = sorted(set(self.state.get('collapsed', [])) ^ {key})
         self.draw_projects()
 
+    def unfolded(self):
+        """The repos that are open: with none, there is nothing left to collapse."""
+        folded = self.state.get('collapsed', [])
+        return [main for main in {main_checkout(root) for root, _ in self.repos} if main not in folded]
+
+    def fold_all(self):
+        """Collapse the list to its repos, or open all of it again."""
+        if self.unfolded():
+            keys = {fold_key(kind, what) for kind, what, *_ in layout(self.repos, self.trees, self.finished, set()) if kind in ('repo', 'tree')}
+        else:
+            keys = {key for key in self.state['collapsed'] if key.startswith('merged:')}  # those are the open ones
+        self.state['collapsed'] = sorted(keys)
+        self.draw_projects()
+
     def draw_projects(self):
         """Bring the Projects rows up to date. A row lives as long as what it shows is listed and only what changed on
         it is set, so its open menu and its focus survive."""
@@ -3277,7 +3294,15 @@ class Window(Adw.ApplicationWindow):
             self.projects.invalidate_sort()  # moves rows by pos without taking them out of the list
             self.order = list(self.rows)
         here = self.act and not self.on_board() and self.act['pid']
-        self.projects.select_row(next((row for key, row in self.rows.items() if key[0] == here), None))
+        listed = next((row for key, row in self.rows.items() if key[0] == here), None)
+        self.projects.select_row(listed)
+        root = repo_root(self.act['cwd']) if here and not listed else None  # folded away: the head it is under shows it
+        head = root and next((row for path in ((main_checkout(root), root), (main_checkout(root),)) for row in self.rows.values() if row.path == path), None)
+        for row in self.rows.values():
+            (row.add_css_class if row is head else row.remove_css_class)('ccc-here')
+        shut = not self.unfolded()
+        self.btn_fold.set_icon_name('ccc-unfold-symbolic' if shut else 'ccc-fold-symbolic')
+        self.btn_fold.set_tooltip_text('Expand all' if shut else 'Collapse all')
 
     def drag_row(self, source, x, y):
         row = self.projects.get_row_at_y(int(y))
@@ -3347,9 +3372,11 @@ class Window(Adw.ApplicationWindow):
                          {'merged': 'caption', 'bare': 'body', 'repo': 'title-4', 'tree': 'heading'}.get(kind, 'caption-heading'), valign=Gtk.Align.CENTER,
                          ellipsize=Pango.EllipsizeMode.END)
         row.count, row.chip = label('', 'caption', 'ccc-sub', hexpand=True, ellipsize=Pango.EllipsizeMode.END), label('', valign=Gtk.Align.CENTER, halign=Gtk.Align.END)
-        for w in (row.name, row.count):
-            box.append(w)
-        box.append(row.chip)
+        extra = Gtk.Box(spacing=8, hexpand=True)
+        box.append(row.name)
+        extra.append(row.count)
+        extra.append(row.chip)
+        box.append(extra)
         if kind == 'merged':
             clean = Gtk.Button(label='Clean up…', css_classes=['flat', 'ccc-clean'], tooltip_text='Delete these worktrees')
             clean.connect('clicked', lambda *_: self.delete_worktrees(row.merged))
@@ -3357,14 +3384,14 @@ class Window(Adw.ApplicationWindow):
             row.set_child(box)
             return row
         add = ('list-add-symbolic', 'New chat here', 'ccc-green', lambda: self.name_chat(what))
-        rename = ('document-edit-symbolic', 'Rename in Projects', 'ccc-blue', lambda: self.rename_head(what))
+        rename = ('ccc-edit-symbolic', 'Rename in Projects', 'ccc-blue', lambda: self.rename_head(what))
         if kind == 'repo':
-            tools = [rename, ('user-trash-symbolic', 'Close all chats of this repo (its folder stays)', 'error', lambda: self.close_repo(what))]
+            tools = [rename, ('ccc-trash-symbolic', 'Close all chats of this repo (its folder stays)', 'error', lambda: self.close_repo(what))]
             tools.insert(0, ('folder-new-symbolic', 'New worktree', 'ccc-green', lambda: self.new_dialog(what, 'tree'))
                          if os.path.isdir(os.path.join(what, '.git')) else add)
         else:
-            tools = [add] if master else [add, rename, ('user-trash-symbolic', 'Delete worktree', 'error', lambda: self.delete_worktrees([what]))]
-        row.set_child(self.with_tools(row, box, tools))
+            tools = [add] if master else [add, rename, ('ccc-trash-symbolic', 'Delete worktree', 'error', lambda: self.delete_worktrees([what]))]
+        row.set_child(self.with_tools(row, box, tools, extra))
         return row
 
     def branch_of(self, root):
@@ -3397,7 +3424,7 @@ class Window(Adw.ApplicationWindow):
         row.chip.set_visible(bool(chip))
         if chip:
             row.chip.set_label(chip[0])
-            row.chip.set_css_classes(['caption', chip[1]] + ['ccc-age'] * bool(row.more))
+            row.chip.set_css_classes(['caption', chip[1]])
         (row.add_css_class if chip and chip[0] == 'merged' else row.remove_css_class)('ccc-done')
         row.merged = merged
 
@@ -3416,13 +3443,16 @@ class Window(Adw.ApplicationWindow):
         row.stage.name = label('', 'caption')
         row.stage.append(row.stage.name)
         listed = kind is Gtk.ListBoxRow  # else a card, which only has the ⋮
+        extra = Gtk.Box(spacing=8)
         row.set_child(self.with_tools(row, box, [
-            ('document-edit-symbolic', 'Rename', 'ccc-blue', lambda: self.rename(row.session)),
-            ('user-trash-symbolic', 'Close chat', 'error', lambda: self.close_chat(row.session))]) if listed else box)
+            ('ccc-edit-symbolic', 'Rename', 'ccc-blue', lambda: self.rename(row.session)),
+            ('ccc-trash-symbolic', 'Close chat', 'error', lambda: self.close_chat(row.session))], extra) if listed else box)
         corner = row.age if listed else self.row_end(row, row.age)
         top, bottom = Gtk.Box(spacing=8), Gtk.Box(spacing=8)
         for w in (row.name, row.stage, corner):
-            top.append(w)
+            (extra if listed and w is not row.name else top).append(w)
+        if listed:
+            top.append(extra)
         for w in (row.where, row.ci, row.files):
             bottom.append(w)
         row.tags = bottom
@@ -3670,17 +3700,37 @@ class Window(Adw.ApplicationWindow):
         corner.set_measure_overlay(row.more, True)
         return corner
 
-    def with_tools(self, row, content, tools):
-        """A row's content with its quick buttons, (icon, tooltip, color, what it does), and the ⋮ over its right end."""
-        line = Gtk.Box(css_classes=['ccc-tools'], halign=Gtk.Align.END, valign=Gtk.Align.CENTER)
+    def with_tools(self, row, content, tools, extra):
+        """A row's content with its quick buttons, (icon, tooltip, color, what it does), and the ⋮. They take the place of
+        extra, the small print, while the pointer, the keyboard's focus or the open menu is on the row."""
+        line = Gtk.Box(css_classes=['ccc-tools'], valign=Gtk.Align.CENTER, visible=False)
         for icon, tip, color, fn in tools:
             button = flat_button(icon, tip, fn)
             button.add_css_class(color)
             line.append(button)
         line.append(self.more_button(row))
-        over = Gtk.Overlay(child=content)
-        over.add_overlay(line)
-        return over
+        button = line.get_first_child()
+        while button:  # a click must not leave the focus, and with it the buttons, on the row
+            button.set_focus_on_click(False)
+            button = button.get_next_sibling()
+        row.more.get_first_child().set_focus_on_click(False)
+        pointer, focus = Gtk.EventControllerMotion(), Gtk.EventControllerFocus()
+
+        def show(*_):
+            on = pointer.contains_pointer() or row.more.get_active() or focus.contains_focus() and self.get_focus_visible()
+            line.set_visible(on)
+            extra.set_visible(not on)
+        pointer.connect('notify::contains-pointer', show)
+        focus.connect('notify::contains-focus', show)
+        row.more.connect('notify::active', show)
+        row.show_tools = show
+        row.add_controller(pointer)
+        row.add_controller(focus)
+        both = Gtk.Box(spacing=6)
+        content.set_hexpand(True)
+        both.append(content)
+        both.append(line)
+        return both
 
     def more_button(self, row):
         """The ⋮ of a row, shown while the pointer or the focus is on the row; a right-click opens its menu too."""
@@ -4158,25 +4208,26 @@ row.ccc-group image.ccc-master { opacity: 1; }
 row.ccc-group.ccc-main:hover { background: alpha(@ccc_teal, 0.18); }
 .navigation-sidebar row.ccc-chat { padding: 0 8px 0 10px; min-height: 38px; border-radius: 7px; }
 .navigation-sidebar row.ccc-chat.ccc-inset { margin-left: 29px; padding-left: 26px; border-left: 2px solid alpha(currentColor, 0.18); border-radius: 0 7px 7px 0; }
-.navigation-sidebar row.ccc-chat:selected { background: alpha(currentColor, 0.12); }
+.navigation-sidebar row.ccc-chat:selected { background: alpha(@accent_bg_color, 0.24); }
+.navigation-sidebar row.ccc-chat:selected .body { font-weight: 700; }
 .navigation-sidebar row.ccc-chat.ccc-waiting { background: alpha(#e2a63d, 0.1); }
 .navigation-sidebar row.ccc-chat.ccc-waiting:hover { background: alpha(#e2a63d, 0.16); }
 .navigation-sidebar row.ccc-chat.ccc-waiting:selected { background: alpha(#e2a63d, 0.2); }
+/* the open chat, or the folded head it is under */
+.navigation-sidebar row.ccc-chat:selected, .navigation-sidebar row.ccc-group.ccc-here { box-shadow: inset 4px 0 @accent_bg_color; }
+.navigation-sidebar row.ccc-group.ccc-here { background: alpha(@accent_bg_color, 0.24); border-radius: 7px; }
 .navigation-sidebar row.ccc-drop-above { box-shadow: inset 0 2px @accent_bg_color; }
 .navigation-sidebar row.ccc-drop-below { box-shadow: inset 0 -2px @accent_bg_color; }
 .ccc-amber { color: @ccc_amber; }
 .ccc-blue { color: @ccc_blue; }
 .ccc-green { color: @ccc_green; }
 .ccc-sub { opacity: 0.75; }
-/* a row's buttons: there for the keyboard, seen on hover, focus and while its menu is open; a card's ⋮ too when it's selected */
-.ccc-tools { background: @ccc_raised; border-radius: 7px; padding: 0 2px; box-shadow: 0 0 0 1px @ccc_line; }
+/* a row's buttons: when they show is up to with_tools(); a card's ⋮ shows on hover, focus, selection and while its menu is open */
 .ccc-tools button, .ccc-tools .ccc-more > button { min-width: 32px; min-height: 30px; padding: 0; border-radius: 6px; }
 row.ccc-group .ccc-tools image { opacity: 1; }
 .ccc-tools image { -gtk-icon-size: 18px; }
 .ccc-tools button.error { color: @error_color; }
-.ccc-tools, flowboxchild.ccc-chat .ccc-more { opacity: 0; }
-.ccc-chat:hover .ccc-tools, .ccc-chat:focus-within .ccc-tools, .ccc-chat.ccc-open .ccc-tools,
-.ccc-group:hover .ccc-tools, .ccc-group:focus-within .ccc-tools, .ccc-group.ccc-open .ccc-tools,
+flowboxchild.ccc-chat .ccc-more { opacity: 0; }
 flowboxchild.ccc-chat:hover .ccc-more, flowboxchild.ccc-chat:focus-within .ccc-more, flowboxchild.ccc-chat:selected .ccc-more,
 flowboxchild.ccc-chat.ccc-open .ccc-more { opacity: 1; }
 flowboxchild.ccc-chat:hover .ccc-age, flowboxchild.ccc-chat:focus-within .ccc-age, flowboxchild.ccc-chat:selected .ccc-age,
