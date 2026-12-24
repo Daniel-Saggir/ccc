@@ -303,7 +303,10 @@ def test_deleting_keeps_commits():
             assert ccc.keep_worktree(tree, 'work', []) == ''
             assert 'on branch work now' in ccc.keep_worktree(tree, 'old', [])
             with open(os.path.join(tree, 'new'), 'w'):
-                assert 'untracked' in ccc.keep_worktree(tree, 'work', [])
+                files, error = ccc.uncommitted(tree)
+                assert (files, error) == ('?? new\n', '')
+                assert ccc.keep_worktree(tree, 'work', []) == ccc.keep_worktree(tree, 'work', [], '?? other\n') == ccc.DIRTY
+                assert ccc.keep_worktree(tree, 'work', [], files) == ''     # the second question showed exactly these
             ccc.load = lambda: [(tree, [chat(name='late', cwd=tree)])]
             assert 'late' in ccc.keep_worktree(tree, 'work', [])
             assert 'late' not in ccc.keep_worktree(tree, 'work', [chat()])  # the confirmation counted it
