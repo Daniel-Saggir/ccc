@@ -837,8 +837,8 @@ def layout(repos, trees, finished, folded, show='all', text='', order=()):
     ('chat', s, root, under)   under = the kind of head it is listed under
     ('bare', root)             a worktree, or the main checkout, without a chat
     ('merged', main, roots)    the merged worktrees without a chat, which start folded
-    folded = the heads to fold, by fold_key(); 'merged:' + main unfolds that one. A repo that isn't in trees (a plain
-    folder) has its chats right under its head."""
+    folded = the heads to fold, by fold_key(); 'merged:' + main unfolds that one. A repo in trees is listed without chats
+    too; one that isn't (a plain folder) has its chats right under its head."""
     ranks = {what: i for i, what in enumerate(order)}
 
     def rank(what):
@@ -846,7 +846,7 @@ def layout(repos, trees, finished, folded, show='all', text='', order=()):
 
     def by_name(root):
         return rank(root), os.path.basename(root).lower(), root
-    mains, rows = {}, []
+    mains, rows = {main: {} for main in trees}, []
     for root, ss in repos:
         mains.setdefault(main_checkout(root), {})[root] = sorted(
             (s for s in ss if show in ('all', group_of(s)) and matches(root, s, text)), key=lambda s: (rank(s['sessionId']), s.get('startedAt') or 0, s['pid']))
@@ -2774,7 +2774,7 @@ class Window(Adw.ApplicationWindow):
         self.new_chat(args='--resume')
 
     def pick_folder(self):
-        """Add a repo (or a plain folder) to those a new chat can start in, and open the New chat window on it."""
+        """Add a repo to Projects (or a plain folder to those a new chat can start in), and open the New chat window on it."""
         def done(dialog, result):
             try:
                 folder = dialog.select_folder_finish(result).get_path()
@@ -2895,17 +2895,26 @@ class Window(Adw.ApplicationWindow):
         self.ask(f'Rename {shown(root)} in Projects', 'Rename', f'Empty: {os.path.basename(root)}', done, text=shown(root))
 
     def close_repo(self, main):
-        """Close all chats of a repo, which takes it off the list; nothing on disk is deleted."""
+        """Close all chats of a repo and take it off the list; nothing on disk is deleted."""
         chats = [s for root, ss in self.repos if main_checkout(root) == main for s in ss]
-        dialog = Adw.AlertDialog(heading=f"Close {len(chats)} chat{'s' * (len(chats) != 1)} of {shown(main)}?",
+
+        def done(_, response):
+            if response != 'close':
+                return
+            self.state['added'] = [root for root in self.state.get('added', []) if root != main]
+            for s in chats:
+                self.do_close(s)
+            self.tick()
+        dialog = Adw.AlertDialog(heading=f"Close {len(chats)} chat{'s' * (len(chats) != 1)} of {shown(main)}?" if chats else f'Take {shown(main)} off the list?',
                                  body='Ends their Claude processes and takes the repo off the list. Its folder and worktrees stay, and '
-                                      'Resume (Alt+O) can bring a conversation back.\n\n' + ', '.join(name_of(s) for s in chats))
+                                      'Resume (Alt+O) can bring a conversation back.\n\n' + ', '.join(name_of(s) for s in chats) if chats else
+                                      'Its folder and worktrees stay. It is listed again when a chat starts in it.')
         dialog.add_response('cancel', 'Cancel')
-        dialog.add_response('close', 'Close all')
+        dialog.add_response('close', 'Close all' if chats else 'Take off')
         dialog.set_response_appearance('close', Adw.ResponseAppearance.DESTRUCTIVE)
         dialog.set_default_response('cancel')
         dialog.set_close_response('cancel')
-        dialog.connect('response', lambda _, response: response == 'close' and [self.do_close(s) for s in chats])
+        dialog.connect('response', done)
         dialog.present(self)
 
     def delete_worktrees(self, roots):
@@ -3120,7 +3129,7 @@ class Window(Adw.ApplicationWindow):
             view = ('swarm', act['pid'])
         elif act and act['slot'] and gather_mates(act):
             view = ('slot', act['slot'])
-        mains = {main_checkout(root) for root, _ in repos}
+        mains = {main_checkout(root) for root, _ in repos}.union(self.state.get('added', []))  # those stay without chats
         trees = {main: worktrees(main) for main in mains if os.path.isdir(os.path.join(main, '.git'))}
         branches = {path: branch for listed in trees.values() for path, branch in listed}
         prs = {path: pr_of(path, branch) for path, branch in branches.items()}
@@ -3149,6 +3158,11 @@ class Window(Adw.ApplicationWindow):
             was = {s['pid']: s['sessionId'] for _, ss in self.repos for s in ss}
             now = {was.get(s['pid']): s['sessionId'] for _, ss in repos for s in ss}
             self.state['order'] = [now.get(what, what) for what in self.state.get('order', [])]
+            # a repo stays listed once a chat starts in it; one that close_repo() is still ending doesn't bring it back
+            added = self.state.setdefault('added', [])
+            for main in sorted({main_checkout(root) for root, ss in repos if any(s['pid'] not in was for s in ss)}):
+                if main in trees and main not in added:
+                    added.append(main)
             self.repos = repos
             self.remember()
             self.notify_waiting()
@@ -3246,7 +3260,7 @@ class Window(Adw.ApplicationWindow):
     def unfolded(self):
         """The repos that are open: with none, there is nothing left to collapse."""
         folded = self.state.get('collapsed', [])
-        return [main for main in {main_checkout(root) for root, _ in self.repos} if main not in folded]
+        return [main for main in {main_checkout(root) for root, _ in self.repos}.union(self.trees) if main not in folded]
 
     def fold_all(self):
         """Collapse the list to its repos, or open all of it again."""
@@ -3267,8 +3281,8 @@ class Window(Adw.ApplicationWindow):
         self.btn_waiting.set_visible(waiting > 0)
         self.need_count.set_label(str(waiting))
         self.need_words.set_label('needs you' if waiting == 1 else 'need you')
-        self.nothing.set_label('No chats match' if self.repos else 'No Claude chats running')
-        self.show_all.set_visible(bool(self.repos))
+        self.nothing.set_label('No chats match' if self.repos or self.trees else 'No Claude chats running')
+        self.show_all.set_visible(bool(self.repos or self.trees))
         old, self.rows = self.rows, {}
         for kind, what, *more in layout(self.repos, self.trees, self.finished, folded, self.state.get('show', 'all'), text,
                                         self.state.get('order', [])):
@@ -3386,7 +3400,7 @@ class Window(Adw.ApplicationWindow):
         add = ('list-add-symbolic', 'New chat here', 'ccc-green', lambda: self.name_chat(what))
         rename = ('ccc-edit-symbolic', 'Rename in Projects', 'ccc-blue', lambda: self.rename_head(what))
         if kind == 'repo':
-            tools = [rename, ('ccc-trash-symbolic', 'Close all chats of this repo (its folder stays)', 'error', lambda: self.close_repo(what))]
+            tools = [rename, ('ccc-trash-symbolic', 'Close all its chats and take it off the list (its folder stays)', 'error', lambda: self.close_repo(what))]
             tools.insert(0, ('folder-new-symbolic', 'New worktree', 'ccc-green', lambda: self.new_dialog(what, 'tree'))
                          if os.path.isdir(os.path.join(what, '.git')) else add)
         else:

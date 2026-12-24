@@ -127,6 +127,9 @@ def test_layout():
     assert rows(repos, trees, folded=['/r/two']) == [r for r in whole if r not in ('wait tree', 'b tree')]
     assert rows(repos, trees, folded=['main:/r', '/gone']) == [r for r in whole if r != 'idle tree']  # the main checkout alone, not its repo
     assert rows([('/r', [idle])]) == ['repo r 1', 'idle repo']                   # a plain folder has no worktrees
+    # a repo without any chat stays, with its worktrees; a filter leaves it out
+    assert rows([], trees) == ['repo r 0', 'bare r', 'bare none', 'bare one', 'bare two']
+    assert rows([], trees, folded=['/r']) == ['repo r 0'] and rows([], trees, show='idle') == rows([], trees, text='zzz') == []
     # the filter chips leave out the worktrees without a chat
     assert rows(repos, trees, show='waiting') == ['repo r 1', 'tree two 1', 'wait tree']
     assert rows(repos, trees, show='busy') == ['repo r 1', 'tree one 1', 'busy tree']
