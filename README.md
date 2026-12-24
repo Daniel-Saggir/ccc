@@ -31,21 +31,25 @@ Open CCC from the app grid, or run `ccc-app`.
 - **Projects:** the chats that need you on top, then every other chat, under its repo and its
   worktree (or **master**, the repo's main folder, with its branch when that is another one). Click a repo or worktree to fold it. Every git worktree of the repo is
   listed; the dim ones have no chat: click one to start a chat in it. Search, or filter with All / Needs you / Working / Idle; sort from
-  the menu at the top of the pane.
+  the button next to the filter.
 - **Rows:** a chat's status dot, name, stage and how long ago its status changed. A worktree shows its PR's result
   (`✓` = CI passes, `CI ✗`, `merged`). Hover for the rest: status, changed files, folder, branch and PR.
-- **⋮** on a row (or a right-click): rename the chat, start another one there, open its pull request, set its
+- **⋮** on a row (or a right-click): rename the chat, copy it to a new one, start another one there, open its pull request, set its
   stage, close it, or delete its worktree.
-- **Status:** an amber dot marks a chat that needs you, a thick blue ring one that is working, a solid blue
+- **Status:** an amber dot marks a chat that needs you, a thick blue ring one that is working, a solid green
   dot one that finished and that you haven't opened since, and a thin gray ring an idle one (dashed: a
   background chat; with a center dot: a chat running outside CCC).
 - **New chat:** pick the repo and where the chat works (the current folder, master or a new
-  worktree), a name (empty = none) and, if you like, a first message. Alt+R or ⋮ renames a chat.
+  worktree), a name (empty = none) and, if you like, a first message. Started from a worktree or master in Projects,
+  it only asks for the name. Alt+R or ⋮ renames a chat.
+- **Copy to a new chat:** ⋮ on a chat starts a new one in the same folder that begins with the whole conversation so far;
+  the original stays as it is.
 - **Go to… (Alt+K):** type part of a chat's name, its repo or an action, then Enter.
 - **N need you**, in the header, or Alt+W: the next chat that waits for you. The chip next to the chat's name
   opens its pull request.
-- **Board (Alt+0):** every chat as a card, on the tabs Your turn, Working and Idle, with the last lines of its
-  output. Click a card (or press Enter on it) to open the chat; ⋮ works as in Projects. The keys for the open chat
+- **Board (Alt+0):** a preview of every conversation on one page: the chats that need your attention on top, with what they ask,
+  then all others with the last thing Claude said, finished ones first. Filter by All, Needs you, Working, Finished or Idle.
+  Click a card (or press Enter on it) to open the chat; ⋮ works as in Projects. The keys for the open chat
   do nothing while the board covers it. A waiting chat that asks one question with a few answers can be answered
   on its card. For any other question, and for answers that allow more than this once, open the chat.
 - **Stages:** ⋮ on a chat marks its ticket Local (blue), QA on stage 0–11 (orange), Review (purple)
@@ -70,6 +74,9 @@ Open CCC from the app grid, or run `ccc-app`.
   menu or is in `!` shell mode; if the chat holds text you haven't sent, the notes are added to it and you press
   Enter. Unsent notes are kept.
 - **Teammates:** a chat's agent team, live in tmux panes, under the changes. Only shown when it has one.
+- **Links and files:** *Links* next to the chat's name, Alt+L, or ⋮ lists every link and file you and Claude named in the chat. Search it,
+  open one with a click (text and code open in VS Code), or star it to keep it on top.
+- **VS Code:** the button next to the chat's name, Alt+E, or ⋮ on a chat or worktree opens that worktree, on its branch.
 - **Plan:** Alt+P shows the chat's plan file.
 - **Notifications:** a desktop notification when a chat starts waiting for you while CCC
   is in the background; clicking it opens the chat.
@@ -78,11 +85,10 @@ Open CCC from the app grid, or run `ccc-app`.
 
 ### Board
 
-*Your turn* (chats that wait for an answer, then chats that finished and you haven't opened since), *Working* and *Idle*.
-The board opens on *Your turn* when it has a chat. Simple questions can be answered on the card.
-A card shows the chat's name, its repo, worktree and branch, and the end of Claude's last reply.
+What waits for an answer comes first; simple questions can be answered on the card. Every card shows the chat's name and status,
+what Claude said last, its repo, worktree and branch, and its changed files, CI and stage.
 
-![The board: a tab for each status, its chats as cards with answer buttons on the ones that wait](images/board.png)
+![The board: the chats that wait, with answer buttons, over previews of all other chats](images/board.png)
 
 ### New chat
 
@@ -117,6 +123,8 @@ A chat that leads an agent team shows its teammates live on the right, next to t
 | Ctrl+= / − / 0 | bigger / smaller / normal text |
 | Alt+← / Alt+→ | show / hide the left / right pane |
 | Alt+D / Alt+T | open / fold Changes / Teammates |
+| Alt+L | links and files of the chat; Ctrl+D stars one |
+| Alt+E | open the chat's worktree in VS Code |
 | Alt+P | the chat's plan |
 | Alt+H | these shortcuts |
 | Ctrl+Shift+C / V | copy / paste |
