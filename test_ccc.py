@@ -112,41 +112,35 @@ def rows(repos, trees={}, finished=(), folded=(), **kw):
 
 
 def test_layout():
-    idle, busy, wait = chat(name='idle'), chat(name='busy', status='busy'), chat(name='wait', status='waiting')
+    idle, busy, wait = chat(name='idle'), chat(name='busy', status='busy'), chat(name='wait', status='waiting', startedAt=1)
     assert rows([]) == []
     # a repo's own chat, a worktree with one chat, one with two of which one waits, and one without
-    repos = [('/r', [idle]), ('/r/one', [busy]), ('/r/two', [wait, chat(name='b')])]
+    repos = [('/r/one', [busy]), ('/r/two', [chat(name='b', startedAt=2), wait]), ('/r', [idle])]
     trees = {'/r': [('/r/one', 'one'), ('/r/two', 'x/two'), ('/r/none', '')]}
-    whole = ['needs needs 1', 'wait needs', 'repo r 3', 'tree one 1', 'busy tree', 'tree two 1', 'b tree', 'tree r 1', 'idle tree', 'bare none']
-    assert rows(repos, trees) == whole
-    assert rows(repos, trees, sort='name') == ['needs needs 1', 'wait needs', 'repo r 3', 'tree r 1', 'idle tree', 'tree one 1', 'busy tree', 'tree two 1', 'b tree', 'bare none']
-    assert rows(repos, trees, folded=['needs']) == [whole[0], *whole[2:]]
-    assert rows(repos, trees, folded=['/r']) == whole[:3]
-    assert rows(repos, trees, folded=['/r/two']) == [r for r in whole if r != 'b tree']
+    whole = ['repo r 4', 'tree r 1', 'idle tree', 'tree one 1', 'busy tree', 'tree two 2', 'wait tree', 'b tree', 'bare none']
+    assert rows(repos, trees) == whole                                           # master first; the first started first
+    for status in ('busy', 'waiting', 'idle'):                                   # no status moves a chat
+        assert rows([(root, [{**s, 'status': status, 'statusUpdatedAt': 9} for s in ss]) for root, ss in repos], trees) == whole
+    assert rows(repos, trees, ['/r/one']) == whole                               # nor does a merged PR
+    assert rows(repos[:2], trees) == ['repo r 3', 'bare r', *whole[3:]]          # master without a chat is first too
+    assert rows(repos, trees, folded=['/r']) == whole[:1]
+    assert rows(repos, trees, folded=['/r/two']) == [r for r in whole if r not in ('wait tree', 'b tree')]
     assert rows(repos, trees, folded=['main:/r', '/gone']) == [r for r in whole if r != 'idle tree']  # the main checkout alone, not its repo
     assert rows([('/r', [idle])]) == ['repo r 1', 'idle repo']                   # a plain folder has no worktrees
     # the filter chips leave out the worktrees without a chat
-    assert rows(repos, trees, show='waiting') == ['needs needs 1', 'wait needs']
+    assert rows(repos, trees, show='waiting') == ['repo r 1', 'tree two 1', 'wait tree']
     assert rows(repos, trees, show='busy') == ['repo r 1', 'tree one 1', 'busy tree']
-    assert rows(repos, trees, show='idle') == ['repo r 2', 'tree two 1', 'b tree', 'tree r 1', 'idle tree']
     # a search: chats by name, repo, folder; worktrees by folder and branch
     assert rows(repos, trees, text='ONE') == ['repo r 1', 'tree one 1', 'busy tree', 'bare none']
     assert rows([('/r', [idle])], trees, text='x/two') == ['repo r 0', 'bare two']
     assert rows(repos, trees, text='zzz') == []
-    # merged worktrees: only those without a chat, also when that chat waits or is filtered out; they start folded
+    # merged worktrees: only those without a chat, also when that chat is filtered out; they start folded
     merged = {'/r': [('/r/one', ''), ('/r/m1', ''), ('/r/m2', '')]}
-    assert rows([('/r/one', [wait])], merged, ['/r/one', '/r/m1', '/r/m2']) == ['needs needs 1', 'wait needs', 'repo r 0', 'tree one 0', "merged r ['/r/m1', '/r/m2']"]
+    assert rows([('/r/one', [wait])], merged, ['/r/one', '/r/m1', '/r/m2']) == ['repo r 1', 'bare r', 'tree one 1', 'wait tree', "merged r ['/r/m1', '/r/m2']"]
     assert rows([('/r/one', [idle])], merged, ['/r/one', '/r/m1'], ['merged:/r'])[-3:] == ['bare m2', "merged r ['/r/m1']", 'bare m1']
     assert rows([('/r/one', [idle])], merged, ['/r/one', '/r/m1'], text='m1') == ['repo r 0', "merged r ['/r/m1']", 'bare m1']
-    # a finished worktree goes last, unless that is switched off
-    two = [('/r/a', [chat(name='a')]), ('/r/b', [chat(name='b')])]
-    assert rows(two, finished=['/r/a']) == ['repo r 2', 'tree b 1', 'b tree', 'tree a 1', 'a tree']
-    assert rows(two, finished=['/r/a'], finished_last=False) == ['repo r 2', 'tree a 1', 'a tree', 'tree b 1', 'b tree']
-    # repos follow their first chat; a repo whose only chat waits keeps its head
-    assert rows([('/a', [idle]), ('/b', [busy]), ('/c', [wait])]) == ['needs needs 1', 'wait needs', 'repo b 1', 'busy repo', 'repo a 1', 'idle repo', 'repo c 0']
-    new, old = chat(name='new', startedAt=2, statusUpdatedAt=1), chat(name='old', startedAt=1, statusUpdatedAt=2)
-    assert rows([('/r', [old, new])], sort='newest')[1:] == ['new repo', 'old repo']
-    assert rows([('/r', [new, old])], sort='recent')[1:] == ['old repo', 'new repo']
+    # repos go by name
+    assert rows([('/b', [wait]), ('/a', [idle])]) == ['repo a 1', 'idle repo', 'repo b 1', 'wait repo']
 
 
 def test_chip_counts():

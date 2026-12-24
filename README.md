@@ -9,7 +9,7 @@ chats running and the next launch shows them again.
 CCC starts at login. After a reboot (tmux gone), it resumes each chat with `claude --resume`
 in its folder, with its terminal tabs.
 
-![CCC: Projects with the chats that need you on top, a chat with a terminal under it, and its changes with a note on a line](images/main.png)
+![CCC: Projects, a chat with a terminal under it, and its changes with a note on a line](images/main.png)
 
 ## Install
 
@@ -28,10 +28,10 @@ Open CCC from the app grid, or run `ccc-app`.
 
 ## What it does
 
-- **Projects:** the chats that need you on top, then every other chat, under its repo and its
-  worktree (or **master**, the repo's main folder, with its branch when that is another one). Click a repo or worktree to fold it. Every git worktree of the repo is
-  listed; the dim ones have no chat: click one to start a chat in it. Search, or filter with All / Needs you / Working / Idle; sort from
-  the button next to the filter.
+- **Projects:** every chat under its repo and its worktree (or **master**, the repo's main folder, with its branch when that
+  is another one). The list stays put: repos and worktrees go by name with master always first, a new chat comes last, and a chat
+  that starts to work or needs you only changes its color. Click a repo or worktree to fold it. Every git worktree of the repo is
+  listed; the dim ones have no chat: click one to start a chat in it. Search, or filter with All / Needs you / Working / Idle.
 - **Rows:** a chat's status dot, name, stage and how long ago its status changed. A worktree shows its PR's result
   (`✓` = CI passes, `CI ✗`, `merged`). Hover for the rest: status, changed files, folder, branch and PR.
 - **⋮** on a row (or a right-click): rename the chat, copy it to a new one, start another one there, open its pull request, set its
@@ -107,7 +107,7 @@ A chat that leads an agent team shows its teammates live on the right, next to t
 
 | Keys | Action |
 | --- | --- |
-| Alt+↑ / Alt+↓ | previous / next chat shown in Projects (sorted, filtered and folded as you see it) |
+| Alt+↑ / Alt+↓ | previous / next chat shown in Projects (filtered and folded as you see it) |
 | Alt+0 | the board of all chats (again: back to the chat) |
 | Alt+W | next chat that needs you |
 | Alt+K | go to a chat or action |
