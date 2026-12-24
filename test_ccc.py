@@ -414,6 +414,8 @@ def test_claude_args():
         assert shown.split('\0')[:-1] == ['--name', text, '--', text]
     assert ccc.claude_args() == ccc.claude_args('', ' \n\t') == ''
     assert ccc.claude_args('a b') == "--name 'a b'"
+    assert ccc.copy_args('1-2') == '--resume 1-2 --fork-session'
+    assert shlex.split(ccc.copy_args('1-2', "it's")) == ['--resume', '1-2', '--fork-session', '--name', "it's"]
     assert ccc.claude_args(message='hi') == '-- hi'
 
 
@@ -424,6 +426,43 @@ def test_bytes_over():
     over = ccc.bytes_over('/x', 'x' * 20000)
     assert ccc.bytes_over('/xyz', 'x' * 20000) == over + 2                  # the folder counts too
     assert ccc.bytes_over('/x', 'é' * 10000) == over                        # bytes, not characters
+
+
+
+def test_shared_in():
+    import json
+    with tempfile.TemporaryDirectory() as d:
+        def put(path, text=''):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, 'a') as f:
+                f.write(text)
+        for name in ('src/a.js', 'my notes.md', 'b.py'):
+            put(f'{d}/{name}')
+        a, notes, b = (f'{d}/{name}' for name in ('src/a.js', 'my notes.md', 'b.py'))
+        names = lambda text: [what for what, _ in ccc.named_in(text, d)]
+        assert names('see https://x.io/a_(b)?q=1, and (https://y.io/z). **https://z.io** [w](https://w.io)') == [
+            'https://x.io/a_(b)?q=1', 'https://y.io/z', 'https://z.io', 'https://w.io']
+        assert names(f'`my notes.md`, src/a.js:12, [b](b.py), @src/a.js and {b}.') == [notes, a, b, a, b]
+        assert names('b.py, gone/x.js, and/or, `ls -a`, https://x.io/src/a.js') == ['https://x.io/src/a.js']  # a bare word isn't a path
+        kibana = "https://k.io/app#/d?_g=(time:(from:now-1d,to:now))&_a=(query:'a')"
+        assert names(f'{kibana}.') == [kibana]
+        home, ccc.HOME = ccc.HOME, d
+        log = f'{d}/.claude/projects/p/sid.jsonl'
+        say = lambda kind, content, **more: json.dumps({'type': kind, 'message': {'content': content}, 'cwd': d, 'timestamp': 't', **more},
+                                                       separators=(',', ':')) + '\n'
+        try:
+            put(log, say('user', 'look at https://one.io <system-reminder>https://no.io</system-reminder>') + say('assistant', [{'type': 'text', 'text': '`b.py`'}])
+                + say('user', [{'type': 'tool_result', 'content': 'https://no.io'}]) + say('user', 'https://no.io', isMeta=True)
+                + say('assistant', [{'type': 'tool_use', 'input': {'x': 'https://no.io'}}]))
+            assert list(ccc.shared_in('sid')) == ['https://one.io', b] and ccc.shared_in('sid')[b][0] == 'Claude'
+            more = say('assistant', [{'type': 'text', 'text': 'https://one.io again'}])
+            put(log, more[:30])                                         # caught mid-write
+            assert list(ccc.shared_in('sid')) == ['https://one.io', b]
+            put(log, more[30:])
+            assert list(ccc.shared_in('sid')) == [b, 'https://one.io']  # named last, listed last
+            assert ccc.shared_in('none') == {}
+        finally:
+            ccc.HOME = home
 
 
 if __name__ == '__main__':
