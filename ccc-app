@@ -40,9 +40,8 @@ VIEW = 'ccc-view-'  # grouped tmux sessions the Teammates pane looks through
 SHELL = os.environ.get('SHELL', '/bin/bash')
 STAGES = {'local': 'Local', 'qa': 'QA', 'review': 'Review', 'prod': 'Prod'}  # colors: .ccc-stage-* in STYLE
 HELP = '''Alt+↑ / Alt+↓   previous / next chat shown in Projects
-Alt+0   board: a preview of every chat (again: back to the chat)
+Alt+0   switch between the chat and the board, a preview of every chat
 Alt+W   next chat that needs you
-Alt+K   go to a chat or action
 Alt+N   new chat (any repo; current folder, master or new worktree)
 Alt+O   resume a past chat
 Alt+X   close the chat
@@ -66,6 +65,7 @@ Shift+drag   select text in a terminal
 In Projects: amber = needs you, thick blue ring = working, solid green = finished and not opened since,
 thin gray ring = idle (dashed: a background chat, with a center dot: runs outside CCC). ±3 = 3 changed files.
 Drag a repo, worktree or chat to move it among those next to it.
+A row's buttons, under the pointer: add a worktree or chat, rename, delete or close, and ⋮ for more.
 ⋮ or right-click on a row: rename, new chat, pull request, stage, close, delete worktree.
 In Changes: click a line, or press Enter on it, to write a note for Claude (Esc: cancel).
 Closing the window keeps every chat running.'''
@@ -797,8 +797,15 @@ def group_of(s):
     return s['status'] if s.get('status') in ACTIVE else 'idle'
 
 
+_names = {}  # a repo or worktree -> what you called it in Projects; its folder and branch keep their names
+
+
+def shown(root):
+    return _names.get(root) or os.path.basename(root) or root
+
+
 def matches(root, s, text):
-    return text.lower() in f"{name_of(s)} {os.path.basename(main_checkout(root))} {os.path.basename(root)} {s['cwd']}".lower()
+    return text.lower() in f"{name_of(s)} {shown(main_checkout(root))} {shown(root)} {os.path.basename(main_checkout(root))} {os.path.basename(root)} {s['cwd']}".lower()
 
 
 def chip_counts(repos, text=''):
@@ -837,7 +844,7 @@ def layout(repos, trees, finished, folded, show='all', text='', order=()):
     for main in sorted(mains, key=by_name):
         roots, under = mains[main], []
         empty = {path for path, branch in [(main, 'master'), *trees[main]] if show == 'all' and path not in roots
-                 and text.lower() in f'{path} {branch}'.lower()} if main in trees else set()
+                 and text.lower() in f'{path} {branch} {shown(path)}'.lower()} if main in trees else set()
         merged = sorted((path for path in empty if path in finished and path != main), key=by_name)
         for root in sorted({*roots, *empty}.difference(merged), key=lambda root: (root != main, rank(root), root in empty, by_name(root))):
             ss = roots.get(root)
@@ -879,14 +886,6 @@ def moved(order, siblings, what, target):
     order.remove(what)
     order.insert(order.index(target) + (siblings.index(what) < siblings.index(target)), what)
     return order
-
-
-def go_to(text, chats, commands):
-    """What Go to… lists for a search: (title, detail, lamp style, what it does). chats = [(name, detail, lamp, fn)] in order,
-    commands = [(title, shortcut, fn)]; the chats come first."""
-    words = text.lower().split()
-    return [item for item in [*chats, *((title, keys, 'none', fn) for title, keys, fn in commands)]
-            if all(word in f'{item[0]} {item[1]}'.lower() for word in words)]
 
 
 def age_text(ms, now):
@@ -1671,14 +1670,13 @@ class NewChat(Adw.Dialog):
         self.win.show_slot(new_slot(cwd, command), cwd)
 
 
-class GoTo(Adw.Dialog):
-    """One search field over every chat and action (Alt+K)."""
-    title, hint, key, width = 'Go to', 'Go to a chat or action', '<Alt>k', 580
+class Links(Adw.Dialog):
+    """Every link and file you and Claude named in a chat (Alt+L), the starred ones first."""
 
-    def __init__(self, win):
-        super().__init__(title=self.title, content_width=self.width)
-        self.win = win
-        self.entry = Gtk.SearchEntry(placeholder_text=self.hint, css_classes=['ccc-palette'])
+    def __init__(self, win, s):
+        super().__init__(title='Links and files', content_width=680)
+        self.win, self.sid, self.found, self.only = win, s['sessionId'], None, ''
+        self.entry = Gtk.SearchEntry(placeholder_text='Find a link or file of this chat', css_classes=['ccc-palette'])
         self.entry.connect('search-changed', lambda *_: self.fill())
         self.entry.connect('activate', lambda *_: self.go(self.list.get_selected_row()))
         self.entry.connect('stop-search', lambda *_: self.close())
@@ -1692,74 +1690,32 @@ class GoTo(Adw.Dialog):
             row.set_header(None if before and before.section == row.section else
                            label(row.section, 'caption-heading', 'ccc-sub', margin_start=12, margin_top=10, margin_bottom=4))
         self.list.set_header_func(head)
-        close = Gtk.Button(label='Close', css_classes=['flat'], halign=Gtk.Align.END)
+        close = Gtk.Button(label='Close', css_classes=['flat'], halign=Gtk.Align.END, hexpand=True)
         close.connect('clicked', lambda *_: self.close())
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_start=8, margin_end=8, margin_top=8, margin_bottom=8)
-        box.append(self.entry)
-        box.append(Gtk.ScrolledWindow(child=self.list, hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True, min_content_height=380))
-        self.foot = foot = Gtk.Box(spacing=6, margin_start=6)
-        for key, what in (('↑ ↓', 'choose'), ('Enter', 'open'), ('Esc', 'close')):
-            foot.append(label(key, 'ccc-key', valign=Gtk.Align.CENTER))
-            foot.append(label(what, 'caption', 'ccc-sub', margin_end=8))
-        close.set_hexpand(True)
-        foot.append(close)
-        box.append(foot)
-        self.set_child(box)
-        self.set_focus(self.entry)
-        keys = Gtk.ShortcutController(propagation_phase=Gtk.PropagationPhase.CAPTURE)
-        for accel, fn in (('Up', lambda: self.move(-1)), ('Down', lambda: self.move(1)), (self.key, self.close)):
-            keys.add_shortcut(shortcut(accel, fn))
-        self.add_controller(keys)
-        self.fill()
-
-    def fill(self):
-        while row := self.list.get_row_at_index(0):  # remove_all() takes the placeholder away too
-            self.list.remove(row)
-        for text, detail, lamp, fn in go_to(self.entry.get_text(), self.win.all_chats(), self.win.commands()):
-            line = Gtk.Box(spacing=12)
-            line.append(Gtk.Box(valign=Gtk.Align.CENTER, css_classes=['ccc-lamp', lamp]))
-            line.append(label(text, hexpand=True, ellipsize=Pango.EllipsizeMode.END))
-            row = Gtk.ListBoxRow(child=line, css_classes=['ccc-goto'])
-            row.section = 'Actions' if lamp == 'none' else 'Chats'
-            if detail:
-                line.append(label(detail, 'ccc-key' if lamp == 'none' else 'ccc-sub', valign=Gtk.Align.CENTER))
-            row.go = fn
-            self.list.append(row)
-        self.list.select_row(self.list.get_row_at_index(0))
-
-    def move(self, d):
-        row = self.list.get_selected_row()
-        to = row and self.list.get_row_at_index(row.get_index() + d)
-        if to:
-            self.list.select_row(to)
-            self.list.get_parent().scroll_to(to, None)
-
-    def go(self, row):
-        if row:
-            self.close()
-            row.go()
-
-
-class Links(GoTo):
-    """Every link and file you and Claude named in a chat (Alt+L), the starred ones first."""
-    title, hint, key, width = 'Links and files', 'Find a link or file of this chat', '<Alt>l', 680
-
-    def __init__(self, win, s):
-        self.sid, self.found, self.only = s['sessionId'], None, ''
-        super().__init__(win)
         kinds, first = Gtk.Box(css_classes=['ccc-switch'], homogeneous=True, margin_start=6, margin_end=6), None
         for only, text in (('', 'All'), ('star', 'Starred'), ('link', 'Links'), ('file', 'Files')):
             button = Gtk.ToggleButton(label=text, group=first, active=not first)
             first = first or button
             button.connect('toggled', lambda button, only=only: button.get_active() and self.show_only(only))
             kinds.append(button)
-        self.get_child().insert_child_after(kinds, self.entry)
-        for w in (label('star', 'caption', 'ccc-sub'), label('Ctrl+D', 'ccc-key', valign=Gtk.Align.CENTER)):
-            self.foot.insert_child_after(w, self.foot.get_last_child().get_prev_sibling() if w.get_label() == 'star' else
-                                         self.foot.get_last_child().get_prev_sibling().get_prev_sibling())
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_start=8, margin_end=8, margin_top=8, margin_bottom=8)
+        box.append(self.entry)
+        box.append(kinds)
+        box.append(Gtk.ScrolledWindow(child=self.list, hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True, min_content_height=380))
+        foot = Gtk.Box(spacing=6, margin_start=6)
+        for key, what in (('↑ ↓', 'choose'), ('Enter', 'open'), ('Ctrl+D', 'star'), ('Esc', 'close')):
+            foot.append(label(key, 'ccc-key', valign=Gtk.Align.CENTER))
+            foot.append(label(what, 'caption', 'ccc-sub', margin_end=8))
+        foot.append(close)
+        box.append(foot)
+        self.set_child(box)
+        self.set_focus(self.entry)
         keys = Gtk.ShortcutController(propagation_phase=Gtk.PropagationPhase.CAPTURE)
-        keys.add_shortcut(shortcut('<Control>d', lambda: self.list.get_selected_row() and self.star(self.list.get_selected_row().what)))
+        for accel, fn in (('Up', lambda: self.move(-1)), ('Down', lambda: self.move(1)), ('<Alt>l', self.close),
+                          ('<Control>d', lambda: self.list.get_selected_row() and self.star(self.list.get_selected_row().what))):
+            keys.add_shortcut(shortcut(accel, fn))
         self.add_controller(keys)
+        self.fill()
 
         def read():
             try:
@@ -1772,6 +1728,18 @@ class Links(GoTo):
             self.found = found
             self.fill()
         threading.Thread(target=read, daemon=True).start()
+
+    def move(self, d):
+        row = self.list.get_selected_row()
+        to = row and self.list.get_row_at_index(row.get_index() + d)
+        if to:
+            self.list.select_row(to)
+            self.list.get_parent().scroll_to(to, None)
+
+    def go(self, row):
+        if row:
+            self.close()
+            row.go()
 
     def show_only(self, only):
         self.only = only
@@ -2093,6 +2061,7 @@ class Window(Adw.ApplicationWindow):
     def __init__(self, app):
         self.state = read_json(STATE) or {}
         self.written = None
+        _names.update(self.state.setdefault('names', {}))
         super().__init__(application=app, title='CCC', default_width=self.state.get('width', 1500),
                          default_height=self.state.get('height', 900))
         if self.state.get('maximized'):
@@ -2109,9 +2078,9 @@ class Window(Adw.ApplicationWindow):
         self.rows, self.order = {}, []  # the Projects rows by (pid, session id) or (kind, folder); their keys as last sorted
         self.trees, self.branches, self.prs, self.waiting = {}, {}, {}, None
 
-        # every action: title, shortcut, function. All but the first two are also listed in Go to…
+        # every action: title, shortcut, function. A menu shows some of them
         commands = [('Previous chat', '<Alt>Up', lambda: self.step(-1)), ('Next chat', '<Alt>Down', lambda: self.step(1)),
-                    ('Next chat that needs you', '<Alt>w', self.next_waiting), ('Go to…', '<Alt>k', self.go_to),
+                    ('Next chat that needs you', '<Alt>w', self.next_waiting),
                     ('Show or hide the board', '<Alt>0', lambda: self.flip(self.btn_board)),
                     ('New chat…', '<Alt>n', self.new_dialog), ('New worktree…', '', lambda: self.new_dialog(where='tree')),
                     ('New chat in master…', '', lambda: self.name_chat(main_checkout(repo_root(self.current_cwd())))),
@@ -2136,9 +2105,6 @@ class Window(Adw.ApplicationWindow):
                     lambda *_, fn=fn, title=title: not self.get_visible_dialog() and (
                         self.on_board() and title in chat_only or fn() or True))))
         self.add_controller(keys)
-        self.commands = lambda: [(title, Gtk.accelerator_get_label(*Gtk.accelerator_parse(accel)[1:]) if accel else '', fn)
-                                 for title, accel, fn in commands if title not in ('Previous chat', 'Next chat', 'Go to…')
-                                 and not (self.on_board() and title in chat_only)]
         self.chat_actions = []
 
         def action_menu(titles):
@@ -2162,8 +2128,9 @@ class Window(Adw.ApplicationWindow):
         self.title, self.place = (label('', style, ellipsize=Pango.EllipsizeMode.END) for style in ('heading', 'caption'))
         self.place.add_css_class('ccc-sub')
         self.title_lamp = Gtk.Box(valign=Gtk.Align.CENTER)
-        self.chip = Gtk.Button(css_classes=['ccc-pr'], valign=Gtk.Align.CENTER, visible=False)
-        chip = Gtk.Box(spacing=5)
+        self.chip = Gtk.Button(css_classes=['ccc-tool'], valign=Gtk.Align.CENTER, visible=False)
+        chip = Gtk.Box(spacing=7)
+        chip.append(Gtk.Image(icon_name='ccc-github-symbolic'))
         chip.append(label('PR'))
         self.chip.state = label('', ellipsize=Pango.EllipsizeMode.END)
         chip.append(self.chip.state)
@@ -2175,15 +2142,22 @@ class Window(Adw.ApplicationWindow):
         self.about = Gtk.Box(spacing=12, margin_start=8)  # the open chat
         self.about.append(self.title_lamp)
         self.about.append(names)
-        slot = Gtk.Box(spacing=6)  # hidden in a narrow window, whether or not there is a PR
+        slot = Gtk.Box()  # hidden in a narrow window, whether or not there is a PR
         slot.append(self.chip)
-        self.btn_code = Gtk.Button(label='VS Code', css_classes=['ccc-pr'], valign=Gtk.Align.CENTER)
-        self.btn_code.connect('clicked', lambda *_: self.open_code())
-        slot.append(self.btn_code)
-        self.btn_links = Gtk.Button(label='Links', css_classes=['ccc-pr'], valign=Gtk.Align.CENTER, tooltip_text='Links and files of this chat  (Alt+L)')
-        self.btn_links.connect('clicked', lambda *_: self.show_links())
-        slot.append(self.btn_links)
-        self.about.append(slot)
+
+        def tool(icon, text, fn):
+            line, words = Gtk.Box(spacing=7), label(text)
+            line.append(Gtk.Image(icon_name=icon))
+            line.append(words)
+            button = Gtk.Button(child=line, css_classes=['ccc-tool'], valign=Gtk.Align.CENTER)
+            button.update_property([Gtk.AccessibleProperty.LABEL], [text])  # also when its words are hidden
+            button.connect('clicked', lambda *_: fn())
+            return button, words
+        self.btn_code, code_words = tool('ccc-vscode', 'VS Code', self.open_code)
+        self.btn_links, links_words = tool('ccc-link-symbolic', 'Links', self.show_links)
+        self.btn_links.set_tooltip_text('Links and files of this chat  (Alt+L)')
+        for w in (slot, self.btn_code, self.btn_links):
+            self.about.append(w)
         header.set_title_widget(Gtk.Box())
         self.btn_projects = icon_button('sidebar-show-symbolic', 'Show Projects  (Alt+←)', self.layout, toggle=True)
         header.pack_start(self.btn_projects)  # only there while Projects is hidden, which has its own
@@ -2201,13 +2175,15 @@ class Window(Adw.ApplicationWindow):
         new = Adw.SplitButton(child=nav('list-add-symbolic', 'New chat', 'Alt+N'), css_classes=['ccc-new'], direction=Gtk.ArrowType.UP,
                               dropdown_tooltip='More ways to start a chat', menu_model=ways)
         new.connect('clicked', lambda *_: self.new_dialog())
-        go = Gtk.Button(child=nav('edit-find-symbolic', 'Go to…', 'Alt+K'), css_classes=['flat', 'ccc-nav'], tooltip_text='Go to a chat or action')
-        go.connect('clicked', lambda *_: self.go_to())
-        self.btn_board = Gtk.ToggleButton(child=nav('view-grid-symbolic', 'Board', 'Alt+0'), css_classes=['flat', 'ccc-nav'],
-                                          tooltip_text='All chats as cards (again: back to the chat)')
+        # the two views, side by side: the one shown is lit
+        self.btn_chat = Gtk.ToggleButton(child=Adw.ButtonContent(icon_name='utilities-terminal-symbolic', label='Chat'),
+                                         tooltip_text='The open chat  (Alt+0)')
+        self.btn_board = Gtk.ToggleButton(child=Adw.ButtonContent(icon_name='view-grid-symbolic', label='Board'), group=self.btn_chat,
+                                          tooltip_text='All chats as cards  (Alt+0)')
+        self.btn_board.bind_property('active', self.btn_chat, 'active', GObject.BindingFlags.SYNC_CREATE | GObject.BindingFlags.INVERT_BOOLEAN)
         self.btn_board.connect('toggled', lambda *_: self.switch_view())
         header.pack_end(Gtk.MenuButton(icon_name='open-menu-symbolic', tooltip_text='Menu', menu_model=action_menu(
-            ('New chat…', 'Go to…', 'Show or hide the board', 'Show the plan', 'Links and files…', 'Open in VS Code', 'Rename this chat…', 'Copy to a new chat…', 'Close this chat…', 'Keyboard shortcuts', 'Check for updates'))))
+            ('New chat…', 'Show or hide the board', 'Show the plan', 'Links and files…', 'Open in VS Code', 'Rename this chat…', 'Copy to a new chat…', 'Close this chat…', 'Keyboard shortcuts', 'Check for updates'))))
         self.btn_update = Gtk.Button(icon_name='software-update-available-symbolic', css_classes=['suggested-action'], visible=False)
         self.btn_update.connect('clicked', lambda *_: self.update())
         header.pack_end(self.btn_update)
@@ -2225,8 +2201,8 @@ class Window(Adw.ApplicationWindow):
                                       tooltip_text='Go to the next chat that needs you  (Alt+W)')
         self.btn_waiting.connect('clicked', lambda *_: self.next_waiting())
         header.pack_end(self.btn_waiting)
-        # in a narrow window the PR goes first (a row's ⋮ opens it too), then the words of "need you"
-        for width, hidden in ((980, [slot]), (820, [slot, self.need_words])):
+        # in a narrow window the PR goes first (a row's ⋮ opens it too), then the words on the buttons
+        for width, hidden in ((980, [slot]), (820, [slot, self.need_words, code_words, links_words])):
             narrow = Adw.Breakpoint.new(Adw.BreakpointCondition.parse(f'max-width: {width}px'))
             for w in hidden:
                 narrow.add_setter(w, 'visible', False)
@@ -2279,17 +2255,17 @@ class Window(Adw.ApplicationWindow):
             chips.append(Gtk.ToggleButton(child=chip, action_name='win.show', action_target=GLib.Variant('s', value), hexpand=True,
                                           css_classes=['flat', 'ccc-chip'], tooltip_text=f'Show: {text}'))
         self.finished = set()
-        top = Gtk.Box(spacing=8, margin_start=14, margin_end=8, css_classes=['ccc-top'])
+        top = Gtk.Box(spacing=10, margin_start=10, margin_end=8, css_classes=['ccc-top'])
         top.append(Gtk.Image.new_from_file(f'{REPO}/icon/local.ccc.App.svg'))
         top.append(label('CCC', 'heading', hexpand=True))
         hide = flat_button('sidebar-show-symbolic', 'Hide Projects  (Alt+←)', lambda: self.btn_projects.set_active(False))
         hide.set_valign(Gtk.Align.CENTER)
         top.append(hide)
-        navs = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, margin_start=8, margin_end=8)
-        for w in (go, self.btn_board):
-            navs.append(w)
+        views = Gtk.Box(homogeneous=True, margin_start=8, margin_end=8, css_classes=['ccc-switch', 'ccc-views'])
+        for w in (self.btn_chat, self.btn_board):
+            views.append(w)
         self.left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=['ccc-sidebar'])
-        for w in (Gtk.WindowHandle(child=top), navs, left_body, new):
+        for w in (Gtk.WindowHandle(child=top), views, left_body, new):
             self.left.append(w)
 
         # middle: one page per chat
@@ -2364,7 +2340,7 @@ class Window(Adw.ApplicationWindow):
             page.append(cards)
         self.none = label('', 'ccc-sub', halign=Gtk.Align.CENTER, margin_top=60)
         page.append(self.none)
-        self.views = Gtk.Stack()
+        self.views = Gtk.Stack(transition_type=Gtk.StackTransitionType.SLIDE_LEFT_RIGHT, transition_duration=250)
         self.views.add_named(self.inner, 'chat')
         self.board = scrolled(page)
         self.board.set_overlay_scrolling(False)  # an overlay scrollbar fades for seconds, frame by frame, after every change on a card
@@ -2820,15 +2796,6 @@ class Window(Adw.ApplicationWindow):
         else:
             self.toast('No chat needs you')
 
-    def go_to(self):
-        GoTo(self).present(self)
-
-    def all_chats(self):
-        """The chats as Go to… lists them: those that need you first, then the working ones."""
-        words = {'waiting': 'Needs you', 'busy': 'Working', 'unread': 'Finished'}
-        return [(name_of(s), f"{words.get(lamp_of(s, self.unread(s)), 'Idle')} · {os.path.basename(main_checkout(root))}", lamp_of(s, self.unread(s)),
-                 lambda s=s: self.go_chat(s)) for s, root in sorted(self.every_chat(), key=lambda chat: RANK[group_of(chat[0])])]
-
     def toggle_term(self, key):
         child = self.stack.get_visible_child()
         if isinstance(child, Page):
@@ -2875,10 +2842,14 @@ class Window(Adw.ApplicationWindow):
 
     def rename(self, s=None):
         s = s or self.act
-        page = self.pages.get(s['slot']) if s and s['slot'] else None
-        if not page:
-            self.toast('No chat to rename' if not s else f'Open {name_of(s)} first, then rename it')
+        if not s:
+            self.toast('No chat to rename')
             return
+        if s['slot'] not in self.pages:
+            self.open_session(s)  # /rename is typed into it
+        page = self.pages.get(s['slot'])
+        if not page:
+            return  # it can't be opened: a toast said why
 
         def done(name):
             if name:
@@ -2886,6 +2857,31 @@ class Window(Adw.ApplicationWindow):
             if page is self.stack.get_visible_child():
                 page.chat.grab_focus()
         self.ask('Rename chat', 'Rename', 'Name', done, text=s.get('name') or '')
+
+    def rename_head(self, root):
+        """What Projects calls a repo or worktree. Its folder and branch keep their names: chats run in there."""
+        def done(name):
+            for names in (_names, self.state['names']):
+                names.pop(root, None)
+                if name and name != os.path.basename(root):
+                    names[root] = name
+            self.write_state()
+            self.draw_projects()
+        self.ask(f'Rename {shown(root)} in Projects', 'Rename', f'Empty: {os.path.basename(root)}', done, text=shown(root))
+
+    def close_repo(self, main):
+        """Close all chats of a repo, which takes it off the list; nothing on disk is deleted."""
+        chats = [s for root, ss in self.repos if main_checkout(root) == main for s in ss]
+        dialog = Adw.AlertDialog(heading=f"Close {len(chats)} chat{'s' * (len(chats) != 1)} of {shown(main)}?",
+                                 body='Ends their Claude processes and takes the repo off the list. Its folder and worktrees stay, and '
+                                      'Resume (Alt+O) can bring a conversation back.\n\n' + ', '.join(name_of(s) for s in chats))
+        dialog.add_response('cancel', 'Cancel')
+        dialog.add_response('close', 'Close all')
+        dialog.set_response_appearance('close', Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_default_response('cancel')
+        dialog.set_close_response('cancel')
+        dialog.connect('response', lambda _, response: response == 'close' and [self.do_close(s) for s in chats])
+        dialog.present(self)
 
     def delete_worktrees(self, roots):
         """Close the worktrees' chats, then remove them; one with uncommitted or untracked files is skipped."""
@@ -3137,7 +3133,7 @@ class Window(Adw.ApplicationWindow):
         pr = None
         if self.on_board():
             count, repos = sum(len(ss) for _, ss in self.repos), len({main_checkout(root) for root, _ in self.repos})
-            title, cwd = 'All chats', ''
+            title, cwd = 'Board', ''
             place = f"{count} chat{'s' * (count != 1)} in {repos} repo{'s' * (repos != 1)}"
         elif self.act:
             title, cwd, root = name_of(self.act), self.act['cwd'], repo_root(self.act['cwd'])
@@ -3278,12 +3274,10 @@ class Window(Adw.ApplicationWindow):
     def head_row(self, kind, what):
         """A row that isn't a chat: see layout()."""
         box = Gtk.Box(spacing=8)
-        row = Gtk.ListBoxRow(child=box, selectable=False, css_classes=['ccc-group', f'ccc-{kind}'])
+        row = Gtk.ListBoxRow(selectable=False, css_classes=['ccc-group', f'ccc-{kind}'])
         row.face, row.root, row.more, row.arrow, row.merged = None, what, None, None, []
-        name = '' if kind == 'merged' else os.path.basename(what) or what
         master = kind in ('tree', 'bare') and main_checkout(what) == what
         if master:
-            name = 'master'
             row.add_css_class('ccc-main')
         if kind in ('tree', 'bare', 'merged'):
             box.set_margin_start(16)
@@ -3296,28 +3290,28 @@ class Window(Adw.ApplicationWindow):
             box.append(row.arrow)
         if kind == 'tree':
             box.append(Gtk.Image(icon_name='ccc-branch-symbolic', css_classes=['ccc-master' if master else 'ccc-sub']))
-        row.name = label(name, 'ccc-master' if master else '' if kind in ('repo', 'tree') else 'ccc-sub',
+        row.name = label('', 'ccc-master' if master else '' if kind in ('repo', 'tree') else 'ccc-sub',
                          {'merged': 'caption', 'bare': 'body', 'repo': 'title-4', 'tree': 'heading'}.get(kind, 'caption-heading'), valign=Gtk.Align.CENTER,
                          ellipsize=Pango.EllipsizeMode.END)
         row.count, row.chip = label('', 'caption', 'ccc-sub', hexpand=True, ellipsize=Pango.EllipsizeMode.END), label('', valign=Gtk.Align.CENTER, halign=Gtk.Align.END)
         for w in (row.name, row.count):
             box.append(w)
-        if kind in ('tree', 'bare'):
-            box.append(self.row_end(row, row.chip))
-        else:
-            box.append(row.chip)
-        if kind == 'repo':
-            buttons = [('list-add-symbolic', f'New chat in master of {name}', lambda: self.name_chat(what))]
-            if os.path.isdir(os.path.join(what, '.git')):
-                buttons.append(('folder-new-symbolic', f'New chat in a new worktree of {name}', lambda: self.new_dialog(what, 'tree')))
-            for icon, tip, fn in buttons:
-                button = flat_button(icon, tip, fn)
-                button.add_css_class('ccc-more')
-                box.append(button)
-        elif kind == 'merged':
+        box.append(row.chip)
+        if kind == 'merged':
             clean = Gtk.Button(label='Clean up…', css_classes=['flat', 'ccc-clean'], tooltip_text='Delete these worktrees')
             clean.connect('clicked', lambda *_: self.delete_worktrees(row.merged))
             box.append(clean)
+            row.set_child(box)
+            return row
+        add = ('list-add-symbolic', 'New chat here', 'ccc-green', lambda: self.name_chat(what))
+        rename = ('document-edit-symbolic', 'Rename in Projects', 'ccc-blue', lambda: self.rename_head(what))
+        if kind == 'repo':
+            tools = [rename, ('user-trash-symbolic', 'Close all chats of this repo (its folder stays)', 'error', lambda: self.close_repo(what))]
+            tools.insert(0, ('folder-new-symbolic', 'New worktree', 'ccc-green', lambda: self.new_dialog(what, 'tree'))
+                         if os.path.isdir(os.path.join(what, '.git')) else add)
+        else:
+            tools = [add] if master else [add, rename, ('user-trash-symbolic', 'Delete worktree', 'error', lambda: self.delete_worktrees([what]))]
+        row.set_child(self.with_tools(row, box, tools))
         return row
 
     def branch_of(self, root):
@@ -3334,7 +3328,8 @@ class Window(Adw.ApplicationWindow):
         # master can be on any branch; a worktree's is in its tooltip
         branch = f'on {branch}' if main_checkout(what) == what and branch not in ('', 'master', 'main') else ''
         chip = ci_chip(pr)
-        return (shut, f"{len(more)} merged worktree{'s' if len(more) > 1 else ''}" if kind == 'merged' else '',
+        return (shut, f"{len(more)} merged worktree{'s' if len(more) > 1 else ''}" if kind == 'merged' else
+                'master' if kind != 'repo' and main_checkout(what) == what else shown(what),
                 ' · '.join(filter(None, (branch, under))),
                 chip and (chip[0].replace('CI ✓', '✓'), chip[1]),
                 more if kind == 'merged' else [], tip)
@@ -3344,8 +3339,7 @@ class Window(Adw.ApplicationWindow):
         row.set_has_tooltip(not (row.more and row.more.get_active()))  # it would cover the menu
         if row.arrow:
             row.arrow.set_from_icon_name('pan-end-symbolic' if shut else 'pan-down-symbolic')
-        if name:
-            row.name.set_label(name)
+        row.name.set_label(name)
         row.count.set_label(count)
         row.chip.set_visible(bool(chip))
         if chip:
@@ -3357,7 +3351,7 @@ class Window(Adw.ApplicationWindow):
     def chat_row(self, kind=Gtk.ListBoxRow):
         """Name, stage and age; under them what else there is to say, see chat_face()."""
         box = Gtk.Box(spacing=10)
-        row = kind(child=box, css_classes=['ccc-chat'])
+        row = kind(css_classes=['ccc-chat'])
         row.face, row.go = None, lambda: self.open_session(row.session)
         row.lamp = Gtk.Box(valign=Gtk.Align.CENTER)
         row.name = label('', hexpand=True, ellipsize=Pango.EllipsizeMode.END)
@@ -3368,7 +3362,11 @@ class Window(Adw.ApplicationWindow):
         row.stage.append(Gtk.Box(valign=Gtk.Align.CENTER, css_classes=['ccc-dot']))
         row.stage.name = label('', 'caption')
         row.stage.append(row.stage.name)
-        corner = self.row_end(row, row.age)
+        listed = kind is Gtk.ListBoxRow  # else a card, which only has the ⋮
+        row.set_child(self.with_tools(row, box, [
+            ('document-edit-symbolic', 'Rename', 'ccc-blue', lambda: self.rename(row.session)),
+            ('user-trash-symbolic', 'Close chat', 'error', lambda: self.close_chat(row.session))]) if listed else box)
+        corner = row.age if listed else self.row_end(row, row.age)
         top, bottom = Gtk.Box(spacing=8), Gtk.Box(spacing=8)
         for w in (row.name, row.stage, corner):
             top.append(w)
@@ -3619,6 +3617,18 @@ class Window(Adw.ApplicationWindow):
         corner.set_measure_overlay(row.more, True)
         return corner
 
+    def with_tools(self, row, content, tools):
+        """A row's content with its quick buttons, (icon, tooltip, color, what it does), and the ⋮ over its right end."""
+        line = Gtk.Box(css_classes=['ccc-tools'], halign=Gtk.Align.END, valign=Gtk.Align.CENTER)
+        for icon, tip, color, fn in tools:
+            button = flat_button(icon, tip, fn)
+            button.add_css_class(color)
+            line.append(button)
+        line.append(self.more_button(row))
+        over = Gtk.Overlay(child=content)
+        over.add_overlay(line)
+        return over
+
     def more_button(self, row):
         """The ⋮ of a row, shown while the pointer or the focus is on the row; a right-click opens its menu too."""
         row.tip = row  # what has the tooltip
@@ -3637,7 +3647,7 @@ class Window(Adw.ApplicationWindow):
         return row.more
 
     def row_menu(self, row):
-        """The menu of a chat, or of a worktree with none or several; made anew each time it opens."""
+        """The menu of a chat, a repo, or a worktree with no chat or several; made anew each time it opens."""
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         menu = Gtk.Popover(child=box, css_classes=['menu', 'ccc-menu'])
 
@@ -3661,7 +3671,8 @@ class Window(Adw.ApplicationWindow):
         if s:
             box.append(Gtk.Separator())
             box.append(self.stage_picker(s['sessionId']))
-        box.append(Gtk.Separator())
+        if s or main_checkout(root) != root:
+            box.append(Gtk.Separator())
         if s:
             item('Close chat…', 'Alt+X', lambda: self.close_chat(row.session), 'error')
         if main_checkout(root) != root:
@@ -4057,17 +4068,17 @@ headerbar button.image-button:not(.suggested-action):not(:checked):not(:hover) {
 .ccc-switch button:checked { background: @ccc_raised; color: @window_fg_color; box-shadow: 0 1px 2px alpha(black, 0.22); }
 button.ccc-need { background: #e8b75c; color: #221700; border-radius: 7px; padding: 0 13px; min-height: 28px; font-size: 0.92em; }
 button.ccc-need:hover { background: #f1c87c; }
-button.ccc-pr { border-radius: 6px; padding: 0 10px; min-height: 24px; font-size: 0.84em; font-weight: normal;
-                background: none; border: 1px solid @ccc_line; }
-button.ccc-pr:hover { background: alpha(currentColor, 0.07); }
+button.ccc-tool { border-radius: 8px; padding: 0 13px; min-height: 34px; font-weight: 600; background: @ccc_raised; border: 1px solid @ccc_line; }
+button.ccc-tool:hover { background: mix(@ccc_raised, @window_fg_color, 0.14); }
+button.ccc-tool image { -gtk-icon-size: 18px; }
 
 /* navigation */
-.ccc-top { min-height: 48px; }
-.ccc-top label { font-size: 1.05em; font-weight: 800; letter-spacing: 1px; }
-.ccc-top > image { -gtk-icon-size: 28px; }
-button.ccc-nav { min-height: 32px; padding: 0 10px; border-radius: 9px; font-weight: normal; }
-button.ccc-nav:checked { background: alpha(currentColor, 0.12); }
-.ccc-nav image, .ccc-new image { opacity: 0.7; }
+.ccc-top { min-height: 64px; }
+.ccc-top label { font-size: 1.75em; font-weight: 800; letter-spacing: 2px; }
+.ccc-top > image { -gtk-icon-size: 48px; }
+.ccc-switch.ccc-views button { min-height: 36px; font-weight: 600; }
+.ccc-switch.ccc-views button:checked { background: @accent_bg_color; color: @accent_fg_color; }
+.ccc-new image { opacity: 0.7; }
 splitbutton.ccc-new { margin: 8px; }
 splitbutton.ccc-new > button, splitbutton.ccc-new > menubutton > button { min-height: 32px; background: @accent_bg_color; color: @accent_fg_color; }
 splitbutton.ccc-new > button { padding: 0 10px; }
@@ -4100,12 +4111,19 @@ row.ccc-group.ccc-main:hover { background: alpha(@ccc_teal, 0.18); }
 .ccc-blue { color: @ccc_blue; }
 .ccc-green { color: @ccc_green; }
 .ccc-sub { opacity: 0.75; }
-/* a row's buttons: there for the keyboard, seen on hover, focus, selection and while its menu is open */
-.ccc-chat .ccc-more, .ccc-group .ccc-more { opacity: 0; }
-.ccc-chat:hover .ccc-more, .ccc-chat:focus-within .ccc-more, .ccc-chat:selected .ccc-more, .ccc-chat.ccc-open .ccc-more,
-.ccc-group:hover .ccc-more, .ccc-group:focus-within .ccc-more, .ccc-group.ccc-open .ccc-more { opacity: 1; }
-.ccc-chat:hover .ccc-age, .ccc-chat:focus-within .ccc-age, .ccc-chat:selected .ccc-age, .ccc-chat.ccc-open .ccc-age,
-.ccc-group:hover .ccc-age, .ccc-group:focus-within .ccc-age, .ccc-group.ccc-open .ccc-age { opacity: 0; }
+/* a row's buttons: there for the keyboard, seen on hover, focus and while its menu is open; a card's ⋮ too when it's selected */
+.ccc-tools { background: @ccc_raised; border-radius: 7px; padding: 0 2px; box-shadow: 0 0 0 1px @ccc_line; }
+.ccc-tools button { min-width: 26px; min-height: 24px; padding: 0; border-radius: 6px; }
+row.ccc-group .ccc-tools image { opacity: 1; -gtk-icon-size: 14px; }
+.ccc-tools image { -gtk-icon-size: 14px; }
+.ccc-tools button.error { color: @error_color; }
+.ccc-tools, flowboxchild.ccc-chat .ccc-more { opacity: 0; }
+.ccc-chat:hover .ccc-tools, .ccc-chat:focus-within .ccc-tools, .ccc-chat.ccc-open .ccc-tools,
+.ccc-group:hover .ccc-tools, .ccc-group:focus-within .ccc-tools, .ccc-group.ccc-open .ccc-tools,
+flowboxchild.ccc-chat:hover .ccc-more, flowboxchild.ccc-chat:focus-within .ccc-more, flowboxchild.ccc-chat:selected .ccc-more,
+flowboxchild.ccc-chat.ccc-open .ccc-more { opacity: 1; }
+flowboxchild.ccc-chat:hover .ccc-age, flowboxchild.ccc-chat:focus-within .ccc-age, flowboxchild.ccc-chat:selected .ccc-age,
+flowboxchild.ccc-chat.ccc-open .ccc-age { opacity: 0; }
 button.ccc-more, .ccc-more > button { min-width: 24px; min-height: 24px; padding: 0; }
 .ccc-clean { min-height: 24px; padding: 0 8px; font-size: 0.86em; font-weight: normal; }
 .ccc-menu button { font-weight: normal; padding: 4px 10px; min-height: 24px; }
@@ -4114,7 +4132,6 @@ button.ccc-more, .ccc-more > button { min-width: 24px; min-height: 24px; padding
 
 /* a chat's status, told apart by shape too: solid, ring, small ring, dashed, dotted */
 .ccc-lamp { min-width: 10px; min-height: 10px; border-radius: 99px; margin: 1px; }
-.ccc-lamp.none { background: none; }
 .ccc-lamp.waiting { background: @ccc_amber; }
 .ccc-lamp.unread { background: @ccc_green; }
 .ccc-lamp.busy { min-width: 5px; min-height: 5px; border: 2.5px solid @ccc_blue; }

@@ -160,6 +160,17 @@ def test_moved():
         'repo s 1', 's repo', 'repo r 3', 'tree r 1', 'm tree', 'bare none', 'tree one 2', 'y tree', 'x tree']
 
 
+def test_shown():
+    s = chat(name='x')
+    ccc._mains['/r/one'] = '/r'
+    ccc._names['/r/one'] = 'Billing'
+    try:
+        assert ccc.shown('/r/one') == 'Billing' and ccc.shown('/r') == 'r' and ccc.shown('/') == '/'
+        assert ccc.matches('/r/one', s, 'bill') and not ccc.matches('/r', s, 'bill')  # found by the name it is shown by
+    finally:
+        ccc._names.clear()
+
+
 def test_chip_counts():
     repos = [('/r', [chat(name='a', status='waiting'), chat(name='b', status='busy')]), ('/s', [chat(name='c', status=None), chat(name='d', status='shell')])]
     assert ccc.chip_counts(repos) == {'all': 4, 'waiting': 1, 'busy': 1, 'idle': 2}
@@ -403,19 +414,6 @@ def test_last_output():
     assert ccc.last_output('● Done.\n\n❯ and now\n  the tests\n\n' + box, False) == 'You: and now the tests'
     assert ccc.last_output(asks(*COMMAND, *YES_NO), True).startswith('Bash command\nList the files\nls -a')
     assert ccc.last_output('', False) == ccc.last_output('', True) == ''
-
-
-def test_go_to():
-    chats = [('Fix login', 'Working · shop', 'busy', 1), ('invoice', 'Needs you · blog', 'waiting', 2)]
-    commands = [('New chat…', 'Alt+N', 3), ('Show the plan', '', 4)]
-    def found(text):
-        return [item[3] for item in ccc.go_to(text, chats, commands)]
-    assert found('') == found('  ') == [1, 2, 3, 4]                         # chats first, all in their order
-    assert found('LOGIN') == found('shop work') == found('work login') == [1]  # every word, in any order, in name or detail
-    assert found('needs') == [2]
-    assert found('alt+n') == [3]
-    assert found('zzz') == found('login blog') == []
-    assert ccc.go_to('plan', chats, commands) == [('Show the plan', '', 'none', 4)]
 
 
 def test_can_open():
