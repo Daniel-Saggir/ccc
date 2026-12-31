@@ -33,11 +33,11 @@ Open CCC from the app grid, or run `ccc-app`.
   that starts to work or needs you only changes its color. Drag a repo, a worktree or a chat to put it where you want it: a worktree stays in its repo,
   a chat in its worktree, and master first. Click a repo or worktree to fold it; the button next to
   the filter collapses or expands all. The open chat has a green bar and background; when it is folded away, the repo or worktree it is in has them. Every git worktree of the repo is
-  listed; the dim ones have no chat: click one to start a chat in it. Search, or filter with All / Needs you / Working / Idle.
+  listed; the dim ones have no chat: click one to start a chat in it. A repo stays listed after its last chat ends, until you take it off with its bin. Search, or filter with All / Needs you / Working / Idle.
 - **Rows:** a chat's status dot, name, stage and how long ago its status changed. A worktree shows its PR's result
   (`✓` = CI passes, `CI ✗`, `merged`). Hover for the rest: status, changed files, folder, branch and PR.
 - **Quick buttons** on the row under the pointer: a repo adds a worktree (green), a worktree or master adds a chat, the pencil (blue)
-  renames, the bin (red) deletes a worktree or closes a chat. On a repo it closes all its chats, never its folder. All of them ask first.
+  renames, the bin (red) deletes a worktree or closes a chat. On a repo it closes all its chats and takes it off the list; its folder stays. All of them ask first.
   Renaming a repo or worktree only changes what Projects calls it, not its folder or branch.
 - **⋮** on a row (or a right-click): rename the chat, copy it to a new one, start another one there, open its pull request, set its
   stage, close it, or delete its worktree.
@@ -45,7 +45,7 @@ Open CCC from the app grid, or run `ccc-app`.
   dot one that finished and that you haven't opened since, and a thin gray ring an idle one (dashed: a
   background chat; with a center dot: a chat running outside CCC).
 - **New chat**, at the bottom of Projects: pick the repo (those with chats come first, then every repo in your Documents folder; *Add a repo…*,
-  in the arrow menu of the button, adds one from anywhere else) and where the chat works: in master, in a worktree you already
+  in the arrow menu of the button, adds one from anywhere else, and lists it in Projects) and where the chat works: in master, in a worktree you already
   have, or in a new worktree, a name (empty = none) and, if you like, a first message. Started from a worktree or master in Projects,
   it only asks for the name. Alt+R or ⋮ renames a chat.
 - **Copy to a new chat:** ⋮ on a chat starts a new one in the same folder that begins with the whole conversation so far;

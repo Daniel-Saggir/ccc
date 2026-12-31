@@ -127,6 +127,9 @@ def test_layout():
     assert rows(repos, trees, folded=['/r/two']) == [r for r in whole if r not in ('wait tree', 'b tree')]
     assert rows(repos, trees, folded=['main:/r', '/gone']) == [r for r in whole if r != 'idle tree']  # the main checkout alone, not its repo
     assert rows([('/r', [idle])]) == ['repo r 1', 'idle repo']                   # a plain folder has no worktrees
+    # a repo without any chat stays, with its worktrees; a filter leaves it out
+    assert rows([], trees) == ['repo r 0', 'bare r', 'bare none', 'bare one', 'bare two']
+    assert rows([], trees, folded=['/r']) == ['repo r 0'] and rows([], trees, show='idle') == rows([], trees, text='zzz') == []
     # the filter chips leave out the worktrees without a chat
     assert rows(repos, trees, show='waiting') == ['repo r 1', 'tree two 1', 'wait tree']
     assert rows(repos, trees, show='busy') == ['repo r 1', 'tree one 1', 'busy tree']
@@ -284,6 +287,26 @@ def test_branch_may_go():
     assert not ccc.branch_may_go('abc', other, '')
     assert not ccc.branch_may_go('abc', None, '')
     assert not ccc.branch_may_go('', merged, 'refs/remotes/origin/main')    # no such branch
+
+
+def test_older_pr():
+    with tempfile.TemporaryDirectory() as d:
+        def git(*args, at=1000):
+            env = {**os.environ, 'GIT_COMMITTER_DATE': f'@{at} +0000'}
+            return subprocess.run(['git', '-c', 'user.name=T', '-c', 'user.email=t@example.invalid', '-C', d, *args], check=True,
+                                  capture_output=True, text=True, env=env).stdout.strip()
+        git('init', '-q', '-b', 'main')
+        git('commit', '-q', '--allow-empty', '-m', 'one')
+        git('branch', 'work', at=2000)
+        head = git('rev-parse', 'work')
+        assert ccc.older_pr(d, 'work', 1500, 'other')           # merged before this branch was made
+        assert not ccc.older_pr(d, 'work', 2500, 'other')       # merged since
+        assert not ccc.older_pr(d, 'work', 1500, head)          # the merged branch, checked out again
+        git('checkout', '-q', 'work')
+        git('commit', '-q', '--allow-empty', '-m', 'two', at=3000)
+        assert ccc.older_pr(d, 'work', 1500, 'other') and not ccc.older_pr(d, 'work', 2500, 'other')
+        git('reflog', 'delete', 'work@{1}')                     # when it was made isn't known any more
+        assert not ccc.older_pr(d, 'work', 1500, 'other')
 
 
 def test_deleting_keeps_commits():
