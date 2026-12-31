@@ -48,6 +48,11 @@ Open CCC from the app grid, or run `ccc-app`.
   in the arrow menu of the button, adds one from anywhere else, and lists it in Projects) and where the chat works: in master, in a worktree you already
   have, or in a new worktree, a name (empty = none) and, if you like, a first message. Started from a worktree or master in Projects,
   it only asks for the name. Alt+R or ⋮ renames a chat.
+- **Automations** (above New chat, or Alt+A): a prompt that starts a chat by itself, hourly, daily, on weekdays, weekly or by a cron line.
+  Each run gets a new worktree, or works in master or a worktree you have, there in the same chat again if you like. An optional
+  *precheck* command skips the run unless it exits with 0. ▶ runs one now (without the precheck), the switch pauses it, and its page lists
+  the past runs: click one to open its chat. They run while CCC is open; one missed while it was closed still runs once if CCC opens within its
+  *Catch up* time. The chats and worktrees of past runs stay until you close or delete them.
 - **Copy to a new chat:** ⋮ on a chat starts a new one in the same folder that begins with the whole conversation so far;
   the original stays as it is.
 - **N need you**, in the header, or Alt+W: the next chat that waits for you. The chip next to the chat's name
@@ -118,6 +123,7 @@ A chat that leads an agent team shows its teammates live on the right, next to t
 | Alt+N | new chat (Ctrl+Enter in its window: start) |
 | Shift+Enter / Alt+Enter | a new line in the message to Claude |
 | Alt+O | resume a past chat |
+| Alt+A | automations |
 | Alt+X | close the chat |
 | Alt+R | rename the chat |
 | Alt+J | terminal under the chat (again: hide) |

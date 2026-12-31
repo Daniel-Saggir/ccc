@@ -2,6 +2,7 @@
 """ccc-app: desktop window for Claude Code: projects | chat (+ terminal) | changes + teammates.
 Every chat runs in its own tmux session (ccc-app-*), so closing the window leaves the chats running
 and the next launch shows them again."""
+import datetime
 import glob
 import json
 import os
@@ -44,6 +45,7 @@ Alt+0   switch between the chat and the board, a preview of every chat
 Alt+W   next chat that needs you
 Alt+N   new chat (any repo; in master, a worktree or a new worktree)
 Alt+O   resume a past chat
+Alt+A   automations: prompts that start chats on a schedule
 Alt+X   close the chat
 Alt+R   rename the chat
 Alt+J   terminal under the chat (again: hide)
@@ -1012,6 +1014,115 @@ def new_worktree(root, name):
     return path, ''
 
 
+# ---------- automations: prompts that start a chat on a schedule ----------
+
+DAYS = ('Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday')  # as cron counts them
+KINDS = ('Hourly', 'Daily', 'Weekdays', 'Weekly', 'Custom (cron)')
+KEPT_RUNS = 30  # per automation
+
+
+def cron_fields(cron):
+    """A cron line's minutes, hours, days, months and weekdays as sets, or ValueError with what is wrong."""
+    parts = cron.split()
+    if len(parts) != 5:
+        raise ValueError('A cron schedule has 5 fields: minute hour day month weekday')
+    fields = []
+    for part, (low, high) in zip(parts, ((0, 59), (0, 23), (1, 31), (1, 12), (0, 7))):
+        found = set()
+        for piece in part.split(','):
+            m = re.fullmatch(r'(?:\*|(\d{1,2})(?:-(\d{1,2}))?)(?:/(\d{1,2}))?', piece, re.ASCII)
+            if not m:
+                raise ValueError(f'“{piece}” isn’t a cron field (numbers, *, a-b, */n)')
+            a, b, step = (int(x) if x else None for x in m.groups())
+            first = low if a is None else a
+            last = b if b is not None else high if a is None or step else a
+            if not low <= first <= last <= high or step == 0:
+                raise ValueError(f'“{piece}” is out of range ({low}-{high})')
+            found.update(range(first, last + 1, step or 1))
+        fields.append(found)
+    fields[4] = {day % 7 for day in fields[4]}  # 7 is Sunday too
+    return fields
+
+
+def next_run(cron, after):
+    """When a cron line is due next after a time (both in seconds, local time zone); None = never (Feb 30)."""
+    minutes, hours, days, months, weekdays = cron_fields(cron)
+    parts = cron.split()
+    either = parts[2][0] != '*' and parts[4][0] != '*'  # cron's rule: with both given, one of them is enough
+    day = datetime.date.fromtimestamp(after)
+    for _ in range(366 * 8 + 1):  # Feb 29 can be 8 years away
+        in_days, in_week = day.day in days, day.isoweekday() % 7 in weekdays
+        if day.month in months and (in_days or in_week if either else in_days and in_week):
+            for hour in sorted(hours):
+                for minute in sorted(minutes):
+                    at = datetime.datetime.combine(day, datetime.time(hour, minute)).timestamp()
+                    if at > after:
+                        return at
+        day += datetime.timedelta(days=1)
+    return None
+
+
+def cron_of(kind, minute, hour, day):
+    """The cron line of a preset, by its place in KINDS."""
+    return (f'{minute} * * * *', f'{minute} {hour} * * *', f'{minute} {hour} * * 1-5', f'{minute} {hour} * * {day}')[kind]
+
+
+def preset_of(cron):
+    """The other way round: (kind, minute, hour, day)."""
+    m = re.fullmatch(r'(\d+) (\*|\d+) \* \* (\*|1-5|[0-6])', cron, re.ASCII)
+    minute, hour, day = m.groups() if m else ('0', '9', None)
+    if not m or hour == '*' and day != '*':
+        return 4, 0, 9, 1
+    kind = 0 if hour == '*' else 1 if day == '*' else 2 if day == '1-5' else 3
+    return kind, int(minute), 9 if hour == '*' else int(hour), int(day) if kind == 3 else 1
+
+
+def cron_text(cron):
+    kind, minute, hour, day = preset_of(cron)
+    at = f'{hour:02}:{minute:02}'
+    return (f'Hourly at :{minute:02}', f'Daily at {at}', f'Weekdays at {at}', f'{DAYS[day]}s at {at}', cron)[kind]
+
+
+def due(auto, now):
+    """What to do with an automation now: '' (nothing), 'run', or 'missed' (CCC was closed for longer than its grace)."""
+    if not auto['enabled'] or not auto.get('next') or auto['next'] > now:
+        return ''
+    return 'run' if now - auto['next'] <= auto['grace'] * 60 + 60 else 'missed'  # a minute: the timer is never exact
+
+
+def auto_command(auto, sid):
+    return f"{CLAUDE} --session-id {sid} {claude_args(auto['name'], auto['prompt'])}"
+
+
+def run_automation(auto, chat, manual):
+    """One run, as it goes into the history: {at, status: started / skipped / failed, why, and the chat's sid, slot, cwd}.
+    chat = the live one to go on in, if any. By hand the precheck isn't asked. Takes long: not for the main thread."""
+    run = {'at': time.time(), 'status': 'failed', 'why': '', 'manual': manual}
+    cwd = auto['repo'] if auto['where'] in ('main', 'tree') else auto['where']
+    if not os.path.isdir(cwd):
+        return {**run, 'why': f'{cwd} is gone'}
+    if auto['precheck'] and not manual:
+        # timeout ends all that the check started, not only its shell
+        code = subprocess.run(['timeout', '-k', '5', '60', 'bash', '-c', auto['precheck']], cwd=cwd, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+        if code:
+            return {**run, 'status': 'skipped', 'why': 'the precheck took over 60 s' if code in (124, 137) else f'the precheck exited with {code}'}
+    if chat:
+        error, _ = say(chat, auto['prompt'], draft_ok=False)
+        return {**run, 'why': f'{name_of(chat)}: {error}'} if error else {
+            **run, 'status': 'started', 'sid': chat['sessionId'], 'slot': chat['slot'], 'cwd': chat['cwd']}
+    if auto['where'] == 'tree':
+        slug = re.sub(r'[^a-z0-9]+', '-', auto['name'].lower()).strip('-')[:40] or 'automation'
+        cwd, error = new_worktree(auto['repo'], f"{slug}-{time.strftime('%m%d-%H%M%S')}")
+        if not cwd:
+            return {**run, 'why': error}
+    sid = str(uuid.uuid4())
+    slot = new_slot(cwd, auto_command(auto, sid))
+    if slot not in tmux('list-sessions', '-F', '#{session_name}').split():
+        return {**run, 'why': 'Claude didn’t start'}
+    return {**run, 'status': 'started', 'sid': sid, 'slot': slot, 'cwd': cwd}
+
+
 def adopt(pane, cwd):
     """Move a chat's pane from another tmux session (like the old ccc workspace) into a session of our own."""
     if tmux('show-options', '-qv', '-t', 'ccc', '@ccc_center') == pane:
@@ -1825,6 +1936,242 @@ class Links(Adw.Dialog):
         self.fill()
 
 
+class Automations(Adw.Dialog):
+    """The automations (Alt+A): a list, and a page to make or edit one, with its past runs."""
+
+    def __init__(self, win):
+        super().__init__(title='Automations', content_width=620, content_height=680)
+        self.win, self.auto = win, None  # auto = the one being edited
+        self.pages = Adw.NavigationView()
+        add = Gtk.Button(icon_name='list-add-symbolic', tooltip_text='New automation')
+        add.connect('clicked', lambda *_: self.edit())
+        self.list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.pages.add(self.page('Automations', self.list, add))
+        self.pages.connect('popped', lambda *_: setattr(self, 'auto', None))
+        self.set_child(self.pages)
+        self.fill()
+
+    def page(self, title, child, button):
+        header = Adw.HeaderBar()
+        header.pack_start(button) if title == 'Automations' else header.pack_end(button)
+        view = Adw.ToolbarView(content=Gtk.ScrolledWindow(child=Adw.Clamp(child=child, margin_top=12, margin_bottom=20, margin_start=16, margin_end=16),
+                                                          hscrollbar_policy=Gtk.PolicyType.NEVER))
+        view.add_top_bar(header)
+        return Adw.NavigationPage(title=title, child=view)
+
+    def fill(self):
+        """Draw the list, and the past runs of the one being edited."""
+        self.drawn = self.outcomes()
+        while child := self.list.get_first_child():
+            self.list.remove(child)
+        autos = self.win.state.get('automations', [])
+        if not autos:
+            empty = Adw.StatusPage(icon_name='document-open-recent-symbolic', title='No automations yet',
+                                   description='A prompt that starts a chat by itself: every morning, every hour, or when you say.')
+            new = Gtk.Button(label='New automation', css_classes=['suggested-action', 'pill'], halign=Gtk.Align.CENTER)
+            new.connect('clicked', lambda *_: self.edit())
+            empty.set_child(new)
+            self.list.append(empty)
+        else:
+            group = Adw.PreferencesGroup(description='They run while CCC is open.')
+            for auto in autos:
+                last = auto['runs'][0] if auto['runs'] else None
+                when = f"next {self.time(auto['next'])}" if auto['enabled'] and auto.get('next') else 'paused' if not auto['enabled'] else 'never due'
+                row = Adw.ActionRow(title=auto['name'], use_markup=False, activatable=True, subtitle_lines=2, subtitle=' · '.join(filter(None, (
+                    shown(auto['repo']), cron_text(auto['cron']), when, last and f"last: {self.outcome(last)}"))))
+                row.connect('activated', lambda _, auto=auto: self.edit(auto))
+                run = flat_button('media-playback-start-symbolic', 'Run now', lambda auto=auto: self.win.run_auto(auto, True))
+                on = Gtk.Switch(active=auto['enabled'], valign=Gtk.Align.CENTER, tooltip_text='Run on its schedule')
+                on.connect('notify::active', lambda on, _, auto=auto: GLib.idle_add(self.win.enable_auto, auto, on.get_active()))
+                run.set_valign(Gtk.Align.CENTER)
+                row.add_suffix(run)
+                row.add_suffix(on)
+                group.add(row)
+            self.list.append(group)
+        if self.auto:
+            self.fill_runs()
+
+    def time(self, at):
+        return time.strftime('%a %d %b %H:%M', time.localtime(at))
+
+    def outcome(self, run):
+        """How a run went, or what its chat does now."""
+        s = self.win.chat_of(run)
+        if s:
+            return where(s, self.win.unread(s))
+        return 'Ended' if run['status'] == 'started' and time.time() - run['at'] > 15 else run['status'].capitalize()  # a new one isn't listed yet
+
+    def refresh(self):
+        """Draw again when a run's chat has another status by now."""
+        if self.drawn != self.outcomes():
+            self.fill()
+
+    def outcomes(self):
+        return [self.outcome(run) for auto in self.win.state.get('automations', []) for run in auto['runs']]
+
+    def fill_runs(self):
+        while child := self.runs.get_first_child():
+            self.runs.remove(child)
+        group = Adw.PreferencesGroup(title='Past runs', visible=bool(self.auto['runs']))
+        for run in self.auto['runs']:
+            row = Adw.ActionRow(title=self.time(run['at']) + ('  (by hand)' if run.get('manual') else ''), use_markup=False,
+                                subtitle=' · '.join(filter(None, (self.outcome(run), run['why']))), activatable=bool(run.get('sid')))
+            if run.get('sid'):
+                row.set_tooltip_text('Open its chat')
+                row.add_suffix(Gtk.Image(icon_name='go-next-symbolic'))
+                row.connect('activated', lambda _, run=run: self.win.open_run(run) and self.close())
+            group.add(row)
+        self.runs.append(group)
+
+    def edit(self, auto=None):
+        self.auto = auto
+        now = auto or {'name': '', 'prompt': '', 'repo': main_checkout(repo_root(self.win.current_cwd())), 'where': 'tree',
+                       'cron': '0 9 * * 1-5', 'precheck': '', 'reuse': False, 'grace': 60}
+        combo = lambda title, names, at=0, **kw: Adw.ComboRow(title=title, model=Gtk.StringList.new(names), selected=at, **kw)
+        search = {'enable_search': True, 'search_match_mode': Gtk.StringFilterMatchMode.SUBSTRING,
+                  'expression': Gtk.PropertyExpression.new(Gtk.StringObject, None, 'string')}
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        self.error = label('', 'error', wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, visible=False)
+
+        what = Adw.PreferencesGroup()
+        self.name = Adw.EntryRow(title='Name', text=now['name'])
+        what.add(self.name)
+        self.prompt = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, accepts_tab=False, left_margin=10, right_margin=10, top_margin=8, bottom_margin=8)
+        self.prompt.get_buffer().set_text(now['prompt'])
+        words = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        words.append(label('Prompt', 'heading', mnemonic_widget=self.prompt))
+        words.append(Gtk.ScrolledWindow(child=self.prompt, css_classes=['ccc-message'], min_content_height=110, max_content_height=240,
+                                        propagate_natural_height=True))
+
+        place = Adw.PreferencesGroup(title='Where')
+        self.choices = repo_choices({now['repo'], *(main_checkout(root) for root, _ in self.win.repos)}, self.win.state.get('added', []))
+        self.repo = combo('Repo', [name for _, name in self.choices], [root for root, _ in self.choices].index(now['repo']), **search)
+        self.place = combo('Works in', [])
+        self.reuse = Adw.SwitchRow(title='Go on in the same chat', subtitle='While the last run’s chat is open, the prompt is typed into it', active=now['reuse'])
+        for w in (self.repo, self.place, self.reuse):
+            place.add(w)
+
+        when = Adw.PreferencesGroup(title='When')
+        kind, minute, hour, day = preset_of(now['cron'])
+        self.kind, self.day = combo('Repeats', KINDS, kind), combo('Day', DAYS, day)
+        self.hour, self.minute = Adw.SpinRow.new_with_range(0, 23, 1), Adw.SpinRow.new_with_range(0, 59, 1)
+        self.hour.set_title('Hour')
+        self.minute.set_title('Minute')
+        self.hour.set_value(hour)
+        self.minute.set_value(minute)
+        self.cron = Adw.EntryRow(title='Cron: minute hour day month weekday', text=now['cron'])
+        self.next = Adw.ActionRow(title='Next run', css_classes=['property'])
+        for w in (self.kind, self.day, self.hour, self.minute, self.cron, self.next):
+            when.add(w)
+
+        more = Adw.PreferencesGroup(title='Conditions')
+        self.precheck = Adw.EntryRow(title='Precheck command (optional): only run if it exits with 0', text=now['precheck'])
+        self.grace = Adw.SpinRow.new_with_range(0, 10080, 15)
+        self.grace.set_title('Catch up, minutes')
+        self.grace.set_subtitle('If CCC was closed at the time, still run when it opens this much later')
+        self.grace.set_value(now['grace'])
+        more.add(self.precheck)
+        more.add(self.grace)
+
+        self.runs = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        for w in (self.error, what, words, place, when, more, self.runs):
+            box.append(w)
+        if auto:
+            delete = Gtk.Button(label='Delete automation…', css_classes=['destructive-action'], halign=Gtk.Align.START)
+            delete.connect('clicked', lambda *_: self.delete(auto))
+            box.append(delete)
+            self.fill_runs()
+        self.repo.connect('notify::selected', lambda *_: self.list_places())
+        self.place.connect('notify::selected', lambda *_: self.sync())
+        for row in (self.kind, self.day):
+            row.connect('notify::selected', lambda *_: self.sync())
+        for row in (self.hour, self.minute):
+            row.connect('notify::value', lambda *_: self.sync())
+        self.cron.connect('changed', lambda *_: self.sync())
+        self.list_places(now['where'])
+        save = Gtk.Button(label='Save', css_classes=['suggested-action'])
+        save.connect('clicked', lambda *_: self.save())
+        self.pages.push(self.page('Edit automation' if auto else 'New automation', box, save))
+
+    def list_places(self, chosen='tree'):
+        """What the repo offers to work in; a plain folder has no worktrees."""
+        repo = self.choices[self.repo.get_selected()][0]
+        self.places = [('main', 'Master')]
+        if os.path.isdir(f'{repo}/.git'):
+            self.places = [('tree', 'New worktree per run'), *self.places,
+                           *((path, f'Worktree {shown(path)}') for path, _ in sorted(worktrees(repo)))]
+        values = [value for value, _ in self.places]
+        if chosen not in values and chosen != 'tree':  # its worktree was deleted: say so instead of picking another
+            self.places.append((chosen, f'{shown(chosen)} (gone)'))
+            values.append(chosen)
+        self.place.set_model(Gtk.StringList.new([text for _, text in self.places]))
+        self.place.set_selected(values.index(chosen) if chosen in values else 0)
+        self.sync()
+
+    def chosen_cron(self):
+        kind = self.kind.get_selected()
+        return ' '.join(self.cron.get_text().split()) if kind == 4 else cron_of(
+            kind, int(self.minute.get_value()), int(self.hour.get_value()), self.day.get_selected())
+
+    def sync(self):
+        """Show the fields that go with the choices made, and when it would run."""
+        kind, at = self.kind.get_selected(), self.place.get_selected()
+        self.day.set_visible(kind == 3)
+        self.hour.set_visible(kind in (1, 2, 3))
+        self.minute.set_visible(kind != 4)
+        self.cron.set_visible(kind == 4)
+        self.reuse.set_visible(at < len(self.places) and self.places[at][0] != 'tree')
+        try:
+            at = next_run(self.chosen_cron(), time.time())
+            self.next.set_subtitle(self.time(at) if at else 'Never: there is no such day')
+        except ValueError as e:
+            self.next.set_subtitle(str(e))
+
+    def save(self):
+        buf = self.prompt.get_buffer()
+        new = {'name': self.name.get_text().strip(), 'prompt': buf.get_text(buf.get_start_iter(), buf.get_end_iter(), True).strip(),
+               'repo': self.choices[self.repo.get_selected()][0], 'where': self.places[self.place.get_selected()][0],
+               'cron': self.chosen_cron(), 'precheck': self.precheck.get_text().strip(), 'grace': int(self.grace.get_value())}
+        new['reuse'] = self.reuse.get_active() and new['where'] != 'tree'
+        error = '' if new['name'] and new['prompt'] else 'It needs a name and a prompt.'
+        try:
+            new['next'] = next_run(new['cron'], time.time())
+            error = error or ('' if new['next'] else 'This schedule is never due.')
+        except ValueError as e:
+            error = error or str(e)
+        cwd = new['where'] if new['where'].startswith('/') else new['repo'] + '/.claude/worktrees/' + 'x' * 52  # the longest name a run gives
+        over = bytes_over(cwd, auto_command(new, str(uuid.uuid4())))
+        error = error or (f'The prompt is about {over} characters too long.' if over else '')
+        self.error.set_label(error)
+        self.error.set_visible(bool(error))
+        if error:
+            self.error.get_ancestor(Gtk.ScrolledWindow).get_vadjustment().set_value(0)
+            return
+        if self.auto:
+            self.auto.update(new)
+        else:
+            self.win.state.setdefault('automations', []).append({**new, 'id': uuid.uuid4().hex, 'enabled': True, 'runs': []})
+        self.win.write_state()
+        self.pages.pop()
+        self.fill()
+
+    def delete(self, auto):
+        dialog = Adw.AlertDialog(heading=f"Delete {auto['name']}?", body='Its schedule and list of past runs go. The chats and worktrees it made stay.')
+        dialog.add_response('cancel', 'Cancel')
+        dialog.add_response('delete', 'Delete')
+        dialog.set_response_appearance('delete', Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_close_response('cancel')
+
+        def answered(_, response):
+            if response == 'delete':
+                self.win.state['automations'].remove(auto)
+                self.win.write_state()
+                self.pages.pop()
+                self.fill()
+        dialog.connect('response', answered)
+        dialog.present(self)
+
+
 class Page(Gtk.Paned):
     """One chat: a terminal attached to its tmux session, with an optional shell under it."""
 
@@ -2108,7 +2455,7 @@ class Window(Adw.ApplicationWindow):
         self.services = {}  # the service rows of Changes by name
         self.changed = None  # the chat the changes are of; just after a switch that isn't self.act yet
         self.editing, self.draft, self.entry = None, '', None
-        self.misses = 0
+        self.misses, self.autos = 0, None  # autos = the Automations window, while open
         self.rows, self.order = {}, []  # the Projects rows by (pid, session id) or (kind, folder); their keys as last sorted
         self.trees, self.branches, self.prs, self.waiting = {}, {}, {}, None
 
@@ -2119,6 +2466,7 @@ class Window(Adw.ApplicationWindow):
                     ('New chat…', '<Alt>n', self.new_dialog), ('New worktree…', '', lambda: self.new_dialog(where='tree')),
                     ('New chat in master…', '', lambda: self.name_chat(main_checkout(repo_root(self.current_cwd())))),
                     ('Add a repo…', '', self.pick_folder), ('Resume a past chat', '<Alt>o', self.resume_chat),
+                    ('Automations…', '<Alt>a', self.show_autos),
                     ('Rename this chat…', '<Alt>r', self.rename), ('Copy to a new chat…', '', self.copy_chat), ('Close this chat…', '<Alt>x', self.close_chat),
                     ('Show the plan', '<Alt>p', self.show_plan), ('Open in VS Code', '<Alt>e', self.open_code), ('Links and files…', '<Alt>l', self.show_links),
                     ('Show or hide the terminal', '<Alt>j', lambda: self.toggle_term(True)),
@@ -2209,6 +2557,9 @@ class Window(Adw.ApplicationWindow):
         new = Adw.SplitButton(child=nav('list-add-symbolic', 'New chat', 'Alt+N'), css_classes=['ccc-new'], direction=Gtk.ArrowType.UP,
                               dropdown_tooltip='More ways to start a chat', menu_model=ways)
         new.connect('clicked', lambda *_: self.new_dialog())
+        autos = Gtk.Button(child=nav('document-open-recent-symbolic', 'Automations', 'Alt+A'), css_classes=['flat', 'ccc-autos'],
+                           tooltip_text='Prompts that start chats on a schedule')
+        autos.connect('clicked', lambda *_: self.show_autos())
         # the two views, side by side: the one shown is lit
         self.btn_chat = Gtk.ToggleButton(child=Adw.ButtonContent(icon_name='utilities-terminal-symbolic', label='Chat'),
                                          tooltip_text='The open chat  (Alt+0)')
@@ -2217,7 +2568,7 @@ class Window(Adw.ApplicationWindow):
         self.btn_board.bind_property('active', self.btn_chat, 'active', GObject.BindingFlags.SYNC_CREATE | GObject.BindingFlags.INVERT_BOOLEAN)
         self.btn_board.connect('toggled', lambda *_: self.switch_view())
         header.pack_end(Gtk.MenuButton(icon_name='open-menu-symbolic', tooltip_text='Menu', menu_model=action_menu(
-            ('New chat…', 'Show or hide the board', 'Show the plan', 'Links and files…', 'Open in VS Code', 'Rename this chat…', 'Copy to a new chat…', 'Close this chat…', 'Keyboard shortcuts', 'Check for updates'))))
+            ('New chat…', 'Automations…', 'Show or hide the board', 'Show the plan', 'Links and files…', 'Open in VS Code', 'Rename this chat…', 'Copy to a new chat…', 'Close this chat…', 'Keyboard shortcuts', 'Check for updates'))))
         self.btn_update = Gtk.Button(icon_name='software-update-available-symbolic', css_classes=['suggested-action'], visible=False)
         self.btn_update.connect('clicked', lambda *_: self.update())
         header.pack_end(self.btn_update)
@@ -2301,7 +2652,7 @@ class Window(Adw.ApplicationWindow):
         for w in (self.btn_chat, self.btn_board):
             views.append(w)
         self.left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=['ccc-sidebar'])
-        for w in (Gtk.WindowHandle(child=top), views, left_body, new):
+        for w in (Gtk.WindowHandle(child=top), views, left_body, autos, new):
             self.left.append(w)
 
         # middle: one page per chat
@@ -2413,6 +2764,7 @@ class Window(Adw.ApplicationWindow):
         self.restore()
         GLib.timeout_add_seconds(2, self.tick)
         self.tick()
+        GLib.timeout_add_seconds(10, self.run_due)
         self.serve()
         if os.path.isdir(f'{REPO}/.git'):
             self.check_updates()
@@ -2784,6 +3136,75 @@ class Window(Adw.ApplicationWindow):
 
     def resume_chat(self):
         self.new_chat(args='--resume')
+
+    # ----- automations -----
+
+    def show_autos(self):
+        self.autos = Automations(self)
+        self.autos.connect('closed', lambda *_: setattr(self, 'autos', None))
+        self.autos.present(self)
+
+    def run_due(self):
+        """Start the automations whose time has come. One missed several times while CCC was closed runs once."""
+        now = time.time()
+        for auto in self.state.get('automations', []):
+            todo = due(auto, now)
+            if todo:
+                was, auto['next'] = auto['next'], next_run(auto['cron'], now)
+                self.write_state()  # before it starts, so a crash can't make it run twice
+                if todo == 'run':
+                    self.run_auto(auto)
+                else:
+                    self.ran(auto, {'at': was, 'status': 'missed', 'why': 'CCC was closed'})
+        return True
+
+    def run_auto(self, auto, manual=False):
+        chat = next(filter(None, map(self.chat_of, auto['runs'])), None) if auto['reuse'] else None
+        if manual:
+            self.toast(f"Starting {auto['name']}…")
+        snapshot = dict(auto)  # it can be edited meanwhile
+
+        def work():
+            try:
+                run = run_automation(snapshot, chat, manual)
+            except Exception as e:
+                run = {'at': time.time(), 'status': 'failed', 'why': str(e), 'manual': manual}
+            GLib.idle_add(self.ran, auto, run)
+        threading.Thread(target=work, daemon=True).start()
+
+    def ran(self, auto, run):
+        auto['runs'] = [run, *auto['runs']][:KEPT_RUNS]
+        self.write_state()
+        if run['status'] == 'failed':
+            self.toast(f"{auto['name']} didn’t run: {run['why']}")
+        if self.autos:
+            self.autos.fill()
+        self.tick()
+
+    def enable_auto(self, auto, on):
+        auto.update(enabled=on, next=next_run(auto['cron'], time.time()))  # what was due while paused is not caught up
+        self.write_state()
+        if self.autos:
+            self.autos.fill()
+
+    def chat_of(self, run):
+        """The live chat of a run: by its session id, or its tmux session, as /clear gives it a new id."""
+        chats = [s for _, ss in self.repos for s in ss] if run.get('sid') else []
+        return next((s for s in chats if s['sessionId'] == run['sid']), None) or chat_in(self.repos, run.get('slot'))
+
+    def open_run(self, run):
+        """Open a run's chat, resumed if it has ended. Returns whether there is one to show."""
+        s = self.chat_of(run)
+        if s:
+            self.open_session(s)
+        elif run['slot'] in tmux('list-sessions', '-F', '#{session_name}').split():  # just started, not listed yet
+            self.show_slot(run['slot'], run['cwd'])
+        elif os.path.isdir(run['cwd']) and glob.glob(f"{HOME}/.claude/projects/*/{run['sid']}.jsonl"):
+            self.new_chat(run['cwd'], f"--resume {run['sid']}")
+        else:
+            self.toast('Its chat or its folder is gone')
+            return False
+        return True
 
     def pick_folder(self):
         """Add a repo to Projects (or a plain folder to those a new chat can start in), and open the New chat window on it."""
@@ -3189,6 +3610,8 @@ class Window(Adw.ApplicationWindow):
                 self.draw_diff()
             self.draw_team(view)
             self.draw_projects()
+            if self.autos:
+                self.autos.refresh()
         if self.again:
             self.again = False
             self.tick()
@@ -4209,6 +4632,7 @@ button.ccc-tool image { -gtk-icon-size: 18px; }
 .ccc-switch.ccc-views button { min-height: 36px; font-weight: 600; }
 .ccc-switch.ccc-views button:checked { background: @accent_bg_color; color: @accent_fg_color; }
 .ccc-new image { opacity: 0.7; }
+button.ccc-autos { margin: 8px 8px 0 8px; padding: 0 10px; min-height: 32px; }
 splitbutton.ccc-new { margin: 8px; }
 splitbutton.ccc-new > button, splitbutton.ccc-new > menubutton > button { min-height: 32px; background: @accent_bg_color; color: @accent_fg_color; }
 splitbutton.ccc-new > button { padding: 0 10px; }

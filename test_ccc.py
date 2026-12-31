@@ -7,6 +7,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 import types
 
 sys.dont_write_bytecode = True
@@ -507,6 +508,51 @@ def test_shared_in():
             assert ccc.shared_in('none') == {}
         finally:
             ccc.HOME = home
+
+
+def test_cron():
+    def after(cron, start):
+        at = ccc.next_run(cron, time.mktime(time.strptime(start, '%Y-%m-%d %H:%M')))
+        return at and time.strftime('%Y-%m-%d %H:%M', time.localtime(at))
+    assert after('0 9 * * 1-5', '2026-01-02 09:00') == '2026-01-05 09:00'  # a Friday, just run: Monday
+    assert after('*/15 * * * *', '2026-01-02 23:50') == '2026-01-03 00:00'
+    assert after('30 8 * * 7', '2026-01-02 09:00') == '2026-01-04 08:30'  # 7 = Sunday
+    assert after('0 0 13 * 5', '2026-01-03 00:00') == '2026-01-09 00:00'  # the 13th or a Friday
+    assert after('0 0 29 2 *', '2026-01-01 00:00') == '2028-02-29 00:00'
+    assert after('0 0 30 2 *', '2026-01-01 00:00') is None
+    for bad in ('', '* * * *', '60 * * * *', '5-1 * * * *', '*/0 * * * *', 'x * * * *', '* * 0 * *', '1,,2 * * * *'):
+        try:
+            ccc.cron_fields(bad)
+        except ValueError:
+            continue
+        raise AssertionError(bad)
+    for kind in range(4):
+        cron = ccc.cron_of(kind, 5, 9, 1)
+        assert ccc.cron_of(*ccc.preset_of(cron)) == cron and ccc.preset_of(cron)[0] == kind
+    assert ccc.preset_of('*/5 * * * *')[0] == ccc.preset_of('0 * * * 1')[0] == 4
+
+
+def test_automation_due():
+    auto = {'enabled': True, 'next': 1000, 'grace': 10}
+    assert [ccc.due(auto, now) for now in (999, 1000, 1600, 1661)] == ['', 'run', 'run', 'missed']
+    assert not ccc.due({**auto, 'enabled': False}, 1000) and not ccc.due({**auto, 'next': None}, 1000)
+
+
+def test_run_automation():
+    started = []
+    keep = ccc.new_slot, ccc.tmux
+    ccc.new_slot, ccc.tmux = lambda cwd, cmd: started.append((cwd, cmd)) or 'slot', lambda *_: 'slot'
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            auto = {'name': 'Nightly', 'prompt': "-it's", 'repo': d, 'where': 'main', 'precheck': 'exit 3'}
+            run = ccc.run_automation(auto, None, False)
+            assert run['status'] == 'skipped' and '3' in run['why'] and not started
+            run = ccc.run_automation(auto, None, True)  # by hand: no precheck
+            assert run['status'] == 'started' and run['cwd'] == d
+            assert shlex.split(started[0][1])[-6:] == ['--session-id', run['sid'], '--name', 'Nightly', '--', "-it's"]
+        assert ccc.run_automation(auto, None, True)['status'] == 'failed'  # the folder is gone
+    finally:
+        ccc.new_slot, ccc.tmux = keep
 
 
 if __name__ == '__main__':
