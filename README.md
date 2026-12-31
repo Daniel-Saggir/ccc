@@ -48,6 +48,13 @@ Open CCC from the app grid, or run `ccc-app`.
   in the arrow menu of the button, adds one from anywhere else, and lists it in Projects) and where the chat works: in master, in a worktree you already
   have, or in a new worktree, a name (empty = none) and, if you like, a first message. Started from a worktree or master in Projects,
   it only asks for the name. Alt+R or ⋮ renames a chat.
+- **In the cloud**, in the New chat window: the chat runs on Anthropic's machines, also while this computer is off. Your message becomes
+  a GitHub issue with the label `claude-ready`, which starts a Claude cloud scheduled task; it works from what is on GitHub (not your
+  `.env` or other ignored files) and opens a pull request. In a public repo everyone can read what you write to it and what it answers in the issue.
+  The first time in a repo, a chat sets this up with you (`cloud-setup.md`). Needs `gh` and the Claude GitHub App.
+  The board shows these chats under *In the cloud*, from what they report on their issue (looked up every 30 seconds while the board is open):
+  answer a question with a click, write to one, or *Continue here*, which copies the chat into a worktree on its branch.
+  They aren't in Projects, and don't count in *N need you*.
 - **Copy to a new chat:** ⋮ on a chat starts a new one in the same folder that begins with the whole conversation so far;
   the original stays as it is.
 - **N need you**, in the header, or Alt+W: the next chat that waits for you. The chip next to the chat's name
@@ -141,6 +148,7 @@ A chat that leads an agent team shows its teammates live on the right, next to t
 | --- | --- |
 | `ccc-app` | the app (one Python file) |
 | `ccc-term` | CLI a chat uses to read and drive its terminal tabs |
+| `cloud-setup.md` | how a chat sets up cloud chats for a repo, and what the cloud worker is told |
 | `skills/ccc-terminal` | Claude Code skill for `ccc-term` |
 | `skills/coordinator` | Claude Code skill: lead a team of agents (`/coordinator`) |
 | `icon/` | app icon |
